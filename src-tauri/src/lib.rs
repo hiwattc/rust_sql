@@ -1,0 +1,121 @@
+//! sqltree backend.
+//!
+//! - `bridge`  : the Java JDBC bridge child process (all database access goes through it)
+//! - `drivers` : JDBC driver catalog, URLs, jar folders
+//! - `guard`   : SQL statement splitter and danger classifier
+//! - `db`      : open connections, execution, metadata (shared by the UI and MCP)
+//! - `mcp`     : MCP server for AI agents (Claude Code)
+//! - `store` / `secrets` / `history` : settings, passwords, query history
+
+mod commands;
+pub mod bridge;
+pub mod db;
+pub mod drivers;
+pub mod error;
+pub mod guard;
+pub mod history;
+pub mod mcp;
+pub mod secrets;
+pub mod store;
+
+use std::path::PathBuf;
+
+use tauri::{Listener, Manager};
+
+fn init_logging() {
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+}
+
+/// The bridge jar: bundled resource, or the dev build output.
+fn bridge_jar(resources: Option<&PathBuf>) -> PathBuf {
+    if let Some(r) = resources {
+        let p = r.join("bridge").join("jdbc-bridge.jar");
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../bridge/dist/jdbc-bridge.jar")
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    init_logging();
+    tracing::info!("sqltree starting");
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let dir = app.path().app_config_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            tracing::info!(dir = %dir.display(), "config directory");
+            let resources = app.path().resource_dir().ok();
+            // A JRE bundled next to the app (resources/jre) is preferred when no path is set.
+            if let Some(r) = &resources {
+                let jre = r.join("jre");
+                if jre.is_dir() && std::env::var_os("SQLTREE_JRE").is_none() {
+                    // SAFETY: set once during setup, before any thread reads the environment.
+                    unsafe { std::env::set_var("SQLTREE_JRE", &jre) };
+                }
+            }
+            let store = store::Store::new(&dir);
+            let bridge = bridge::Bridge::new(bridge_jar(resources.as_ref()));
+            bridge.set_app(app.handle().clone());
+            bridge.set_java(&store.settings().java_path);
+            let mut driver_dirs = vec![dir.join("drivers")];
+            if let Some(r) = &resources {
+                driver_dirs.push(r.join("drivers"));
+            }
+            driver_dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../drivers"));
+            let history = history::History::new(dir.join("history.jsonl"));
+            app.manage(db::Db::new(bridge, history, driver_dirs));
+            app.manage(store);
+            let hub = mcp::McpHub::default();
+            hub.set_app(app.handle().clone());
+            app.manage(hub);
+            let handle = app.handle().clone();
+            app.listen_any("bridge-exit", move |_| {
+                handle.state::<db::Db>().forget_all();
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::app_info,
+            commands::settings_get,
+            commands::settings_save,
+            commands::drivers_list,
+            commands::driver_download,
+            commands::driver_import,
+            commands::driver_remove,
+            commands::driver_check,
+            commands::bridge_status,
+            commands::bridge_restart,
+            commands::conn_list,
+            commands::conn_save,
+            commands::conn_delete,
+            commands::conn_reorder,
+            commands::conn_test,
+            commands::conn_open,
+            commands::conn_close,
+            commands::conn_open_list,
+            commands::sql_analyze,
+            commands::sql_execute,
+            commands::sql_cancel,
+            commands::sql_fetch,
+            commands::tx_set_autocommit,
+            commands::tx_end,
+            commands::meta,
+            commands::meta_ddl,
+            commands::history_list,
+            commands::history_clear,
+            commands::file_write,
+            commands::file_read,
+            mcp::mcp_apply,
+            mcp::mcp_status,
+            mcp::mcp_token,
+            mcp::mcp_tools,
+            mcp::mcp_reply,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running sqltree");
+}

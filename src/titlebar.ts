@@ -1,0 +1,86 @@
+// Custom title bar (the window has no OS decorations): menu, drag area, AI status, theme,
+// settings and window controls (traffic lights on macOS, ─ ☐ ✕ on Windows).
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { api } from "./ipc";
+import { connectionDialog } from "./dialogs";
+import { activityDialog, unseenCount } from "./mcpui";
+import { driversDialog, historyDialog, settingsDialog, themePicker } from "./panels";
+import { on, state } from "./state";
+import { themeById } from "./themes";
+import { h, icon, isMac, modKey, put } from "./util";
+import { insertSql, newTab, openFile } from "./workspace";
+
+export function initTitlebar(root: HTMLElement) {
+  const win = getCurrentWindow();
+  const controls = isMac
+    ? h(
+        "div",
+        { class: "traffic" },
+        h("button", { class: "tl tl-close", title: "닫기", onclick: () => win.close() }),
+        h("button", { class: "tl tl-min", title: "최소화", onclick: () => win.minimize() }),
+        h("button", { class: "tl tl-max", title: "확대/축소", onclick: () => win.toggleMaximize() }),
+      )
+    : h(
+        "div",
+        { class: "winctl" },
+        h("button", { class: "wc", title: "최소화", onclick: () => win.minimize() }, h("span", { class: "wc-min" })),
+        h("button", { class: "wc", title: "최대화", onclick: () => win.toggleMaximize() }, h("span", { class: "wc-max" })),
+        h("button", { class: "wc wc-close", title: "닫기", onclick: () => win.close() }, h("span", { class: "wc-x" })),
+      );
+  const menuBtn = (label: string, title: string, fn: () => void, ic?: HTMLElement) => h("button", { class: "tbar-btn", title, onclick: fn }, ic ?? null, label);
+  const ai = h("button", { class: "ai-pill", title: "AI 활동 (MCP)", onclick: () => activityDialog() });
+  const paintAi = async () => {
+    const st = await api.mcpStatus().catch(() => ({ running: false, port: 0, url: "" }));
+    const n = unseenCount();
+    ai.className = `ai-pill${st.running ? " on" : ""}`;
+    put(ai, icon("ai"), h("span", null, st.running ? "MCP" : "MCP 꺼짐"), n ? h("b", { class: "ai-count" }, String(n > 99 ? "99+" : n)) : null);
+    ai.title = st.running ? `MCP 서버 실행 중: ${st.url}\n클릭하면 AI 활동 기록` : "MCP 서버가 꺼져 있습니다 (설정 > AI / MCP)";
+  };
+  on("mcp-activity", paintAi);
+  on("mcp-status", paintAi);
+  paintAi();
+  let pop: HTMLElement | null = null;
+  const themeBtn = h("button", { class: "tbar-icon", title: "테마" }, icon("palette"));
+  themeBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (pop) {
+      pop.remove();
+      pop = null;
+      return;
+    }
+    pop = h("div", { class: "popover theme-pop" }, h("div", { class: "pop-title" }, "테마 · ", themeById(state.settings.theme).name), themePicker(() => pop?.querySelector(".pop-title")?.replaceChildren("테마 · ", themeById(state.settings.theme).name)));
+    document.body.append(pop);
+    const r = themeBtn.getBoundingClientRect();
+    pop.style.top = `${r.bottom + 6}px`;
+    pop.style.right = `${Math.max(8, window.innerWidth - r.right)}px`;
+    const close = (ev: MouseEvent) => {
+      if (pop && !pop.contains(ev.target as Node) && ev.target !== themeBtn) {
+        pop.remove();
+        pop = null;
+        document.removeEventListener("mousedown", close);
+      }
+    };
+    document.addEventListener("mousedown", close);
+  });
+  const drag = h("div", { class: "tbar-drag", "data-tauri-drag-region": "" });
+  // Double-click on a drag region toggles maximize (handled by Tauri).
+  const parts: (HTMLElement | null)[] = [
+    isMac ? controls : null,
+    h("div", { class: "brand", "data-tauri-drag-region": "" }, h("span", { class: "brand-ic" }, icon("db")), h("b", null, "sqltree")),
+    h(
+      "div",
+      { class: "tbar-menu" },
+      menuBtn("새 연결", "새 연결", () => connectionDialog(), icon("plus")),
+      menuBtn("새 쿼리", `새 SQL 편집기 (${modKey}+T)`, () => newTab()),
+      menuBtn("열기", `SQL 파일 열기 (${modKey}+O)`, () => openFile()),
+      menuBtn("기록", `쿼리 기록 (${modKey}+Shift+H)`, () => historyDialog((sql, id) => insertSql(sql, id || null)), icon("history")),
+      menuBtn("드라이버", "JDBC 드라이버 관리", () => driversDialog(), icon("plug")),
+    ),
+    drag,
+    ai,
+    themeBtn,
+    h("button", { class: "tbar-icon", title: "설정", onclick: () => settingsDialog() }, icon("gear")),
+    isMac ? null : controls,
+  ];
+  root.append(...parts.filter((x): x is HTMLElement => !!x));
+}

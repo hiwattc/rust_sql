@@ -1,0 +1,214 @@
+// Result panel of an editor tab: one sub-tab per result set plus the message log.
+import { save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { api, type ExecItem, type RowsResult } from "./ipc";
+import { Grid } from "./grid";
+import { valueViewer } from "./dialogs";
+import { state } from "./state";
+import { clear, errText, fmtMs, h, icon, put, toast } from "./util";
+
+interface Pane {
+  label: string;
+  grid?: Grid;
+  sql?: string;
+  elapsed?: number;
+  fetchable?: boolean;
+}
+
+export class ResultPanel {
+  el: HTMLElement;
+  private tabsEl: HTMLElement;
+  private bodyEl: HTMLElement;
+  private toolEl: HTMLElement;
+  private msgEl: HTMLElement;
+  private panes: Pane[] = [];
+  private active = -1; // -1 = messages
+  private fetching = false;
+  private busyEl: HTMLElement;
+  private timer: number | undefined;
+
+  constructor(private connId: () => string | null) {
+    this.tabsEl = h("div", { class: "res-tabs" });
+    this.toolEl = h("div", { class: "res-tools" });
+    this.msgEl = h("div", { class: "res-msgs" });
+    this.bodyEl = h("div", { class: "res-body" });
+    this.busyEl = h("div", { class: "res-busy" });
+    this.el = h("div", { class: "results" }, h("div", { class: "res-head" }, this.tabsEl, this.busyEl, this.toolEl), this.bodyEl);
+    this.paint();
+  }
+
+  busy(on: boolean, label = "실행 중") {
+    clearInterval(this.timer);
+    if (!on) {
+      this.busyEl.textContent = "";
+      this.busyEl.classList.remove("on");
+      return;
+    }
+    const t0 = Date.now();
+    this.busyEl.classList.add("on");
+    const tick = () => (this.busyEl.textContent = `${label}… ${fmtMs(Date.now() - t0)}`);
+    tick();
+    this.timer = window.setInterval(tick, 100);
+  }
+
+  progress(index: number, total: number) {
+    this.busyEl.textContent = `실행 중… ${index + 1}/${total}`;
+  }
+
+  log(kind: "ok" | "err" | "info" | "warn", text: string, sql?: string) {
+    this.msgEl.querySelector(".empty")?.remove();
+    const d = new Date();
+    const p = (n: number) => String(n).padStart(2, "0");
+    this.msgEl.append(
+      h(
+        "div",
+        { class: `msg msg-${kind}` },
+        h("span", { class: "msg-time" }, `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`),
+        h("div", { class: "msg-main" }, h("div", { class: "msg-text" }, text), sql ? h("pre", { class: "msg-sql" }, sql.length > 400 ? sql.slice(0, 400) + "…" : sql) : null),
+      ),
+    );
+    this.msgEl.scrollTop = this.msgEl.scrollHeight;
+  }
+
+  /** Shows the results of a run (replacing the previous result sets). */
+  show(items: ExecItem[]) {
+    this.panes = [];
+    let lastRows: Pane | null = null;
+    let anyError = false;
+    items.forEach((it, idx) => {
+      if (!it.ok) {
+        anyError = true;
+        this.log("err", it.error ?? "오류", it.sql);
+        return;
+      }
+      for (const w of it.warnings ?? []) this.log("warn", w);
+      for (const r of it.results) {
+        if (r.type === "rows") {
+          const pane: Pane = { label: "", sql: it.sql, elapsed: it.elapsedMs };
+          pane.grid = this.makeGrid(r, pane, it.sql);
+          this.panes.push(pane);
+          pane.label = `결과 ${this.panes.length}`;
+          lastRows = pane;
+          this.log("ok", `${r.rows.length.toLocaleString()}행${r.hasMore ? "+" : ""} 조회 · ${fmtMs(it.elapsedMs)}`, it.sql);
+        } else {
+          this.log("ok", `${it.verb || "문장"} 완료 · ${r.count.toLocaleString()}행 영향 · ${fmtMs(it.elapsedMs)}`, it.sql);
+        }
+      }
+      if (!it.results.length) this.log("ok", `${it.verb || "문장"} 완료 · ${fmtMs(it.elapsedMs)}`, it.sql);
+      void idx;
+    });
+    // Only the very last result set keeps an open cursor in the bridge.
+    const lastItem = items[items.length - 1];
+    if (lastRows && lastItem?.ok) {
+      const lr = lastItem.results[lastItem.results.length - 1];
+      if (lr?.type === "rows" && lr.hasMore && (lastRows as Pane).grid) (lastRows as Pane).fetchable = true;
+    }
+    // First result set; the messages when nothing returned rows or the run failed.
+    this.active = this.panes.length && !anyError ? 0 : -1;
+    this.paint();
+  }
+
+  private makeGrid(r: RowsResult, pane: Pane, sql: string) {
+    const table = /\bfrom\s+([A-Za-z0-9_."`$#\[\]]+)/i.exec(sql)?.[1];
+    const g = new Grid(r.columns, r.rows, {
+      onFetchMore: () => this.fetchMore(pane),
+      onExport: () => this.exportCsv(pane),
+      onView: (c, v) => valueViewer(c.name, c.typeName, v),
+      tableName: table,
+    });
+    g.hasMore = r.hasMore;
+    return g;
+  }
+
+  async fetchMore(pane: Pane, all = false) {
+    const id = this.connId();
+    if (!pane.fetchable || this.fetching || !id || !pane.grid) return;
+    this.fetching = true;
+    this.busy(true, "가져오는 중");
+    try {
+      do {
+        const r = await api.sqlFetch(id, state.settings.maxRows);
+        pane.grid.append(r.rows, r.hasMore);
+        if (!r.hasMore) pane.fetchable = false;
+      } while (all && pane.fetchable && pane.grid.rows.length < 1_000_000);
+    } catch (e) {
+      pane.fetchable = false;
+      pane.grid.hasMore = false;
+      toast(errText(e), "error");
+    } finally {
+      this.fetching = false;
+      this.busy(false);
+      this.paintTools();
+    }
+  }
+
+  async exportCsv(pane: Pane) {
+    if (!pane.grid) return;
+    if (pane.fetchable && !(await this.confirmAll(pane))) return;
+    const path = await saveDialog({ defaultPath: "result.csv", filters: [{ name: "CSV", extensions: ["csv"] }] });
+    if (!path) return;
+    try {
+      await api.fileWrite(path, pane.grid.csv(), true);
+      toast(`${pane.grid.visibleCount().toLocaleString()}행을 저장했습니다.`, "ok");
+    } catch (e) {
+      toast(errText(e), "error");
+    }
+  }
+
+  private async confirmAll(pane: Pane) {
+    // Export everything: fetch the rest first.
+    await this.fetchMore(pane, true);
+    return true;
+  }
+
+  private paint() {
+    clear(this.tabsEl);
+    this.panes.forEach((p, i) => {
+      this.tabsEl.append(
+        h(
+          "button",
+          { class: `res-tab${i === this.active ? " on" : ""}`, onclick: () => ((this.active = i), this.paint()) },
+          p.label,
+          h("small", null, `${p.grid?.rows.length.toLocaleString()}${p.grid?.hasMore ? "+" : ""}`),
+        ),
+      );
+    });
+    this.tabsEl.append(h("button", { class: `res-tab${this.active === -1 ? " on" : ""}`, onclick: () => ((this.active = -1), this.paint()) }, "메시지"));
+    clear(this.bodyEl);
+    if (this.active === -1) {
+      if (!this.msgEl.childElementCount) this.msgEl.append(h("div", { class: "empty" }, "실행: ", h("kbd", null, "Ctrl/⌘+Enter"), " 현재 문장 · ", h("kbd", null, "Ctrl/⌘+Shift+Enter"), " 스크립트 전체"));
+      this.bodyEl.append(this.msgEl);
+    } else {
+      this.msgEl.querySelector(".empty")?.remove();
+      const g = this.panes[this.active].grid;
+      if (g) this.bodyEl.append(g.el);
+    }
+    this.paintTools();
+  }
+
+  private paintTools() {
+    clear(this.toolEl);
+    const p = this.panes[this.active];
+    if (!p?.grid) {
+      if (this.active === -1 && this.msgEl.childElementCount)
+        this.toolEl.append(h("button", { class: "tb-btn sm", onclick: () => (clear(this.msgEl), this.paint()) }, "지우기"));
+      return;
+    }
+    const g = p.grid;
+    const filter = h("input", { class: "input input-sm res-filter", placeholder: "결과 내 검색", oninput: (e: Event) => g.setFilter((e.target as HTMLInputElement).value) });
+    put(
+      this.toolEl,
+      filter,
+      h("span", { class: "res-info" }, `${g.rows.length.toLocaleString()}행${g.hasMore ? " (더 있음)" : ""} · ${fmtMs(p.elapsed ?? 0)}`),
+      p.fetchable ? h("button", { class: "tb-btn sm", onclick: () => this.fetchMore(p) }, "더 가져오기") : null,
+      p.fetchable ? h("button", { class: "tb-btn sm", onclick: () => this.fetchMore(p, true) }, "모두") : null,
+      h("button", { class: "tb-btn sm", title: "CSV로 내보내기", onclick: () => this.exportCsv(p) }, icon("download"), "CSV"),
+    );
+  }
+
+  /** Current grid for AI agents (get_result). */
+  snapshot(max: number) {
+    const p = this.panes[this.active] ?? this.panes[this.panes.length - 1];
+    if (!p?.grid) return null;
+    return { sql: p.sql, ...p.grid.snapshot(max) };
+  }
+}

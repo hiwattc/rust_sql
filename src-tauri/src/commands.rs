@@ -1,0 +1,333 @@
+//! Tauri commands called by the window.
+
+use std::path::PathBuf;
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use tauri::{AppHandle, Emitter, State};
+
+use crate::db::{Db, OpenInfo, Outcome};
+use crate::drivers::{self, DriverDef};
+use crate::error::AppError;
+use crate::guard::{self, Statement};
+use crate::history::Entry;
+use crate::store::{ConnConfig, Settings, Store};
+
+#[derive(Serialize)]
+pub struct AppInfo {
+    name: &'static str,
+    version: &'static str,
+    os: &'static str,
+    config_dir: String,
+}
+
+#[tauri::command]
+pub fn app_info(store: State<'_, Store>) -> AppInfo {
+    AppInfo { name: "sqltree", version: env!("CARGO_PKG_VERSION"), os: std::env::consts::OS, config_dir: store.dir().display().to_string() }
+}
+
+// ---- settings ----
+
+#[tauri::command]
+pub fn settings_get(store: State<'_, Store>) -> Settings {
+    store.settings()
+}
+
+#[tauri::command]
+pub fn settings_save(store: State<'_, Store>, db: State<'_, Db>, settings: Settings) -> Result<(), AppError> {
+    db.bridge.set_java(&settings.java_path);
+    store.save_settings(&settings)
+}
+
+// ---- drivers / bridge ----
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriverStatus {
+    #[serde(flatten)]
+    def: DriverDef,
+    jars: Vec<String>,
+    folder: String,
+}
+
+#[tauri::command]
+pub fn drivers_list(db: State<'_, Db>) -> Vec<DriverStatus> {
+    drivers::DRIVERS
+        .iter()
+        .map(|d| DriverStatus {
+            def: d.clone(),
+            jars: drivers::jars(&db.driver_dirs, d.kind).iter().map(|p| p.display().to_string()).collect(),
+            folder: db.user_driver_dir().join(d.kind).display().to_string(),
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub async fn driver_download(db: State<'_, Db>, kind: String) -> Result<Vec<String>, AppError> {
+    let d = drivers::def(&kind).ok_or_else(|| AppError::new("알 수 없는 드라이버입니다.", &kind))?;
+    if d.maven.is_empty() {
+        return Err(AppError::new(format!("{} 드라이버는 자동 다운로드를 지원하지 않습니다. jar 파일을 직접 추가하세요.", d.label), &kind));
+    }
+    let dir = db.user_driver_dir().join(d.kind);
+    let mut out = Vec::new();
+    for m in d.maven {
+        let dest = dir.join(drivers::file_name(m));
+        db.bridge
+            .call("download", json!({ "url": format!("{}{m}", drivers::MAVEN), "dest": dest.display().to_string() }))
+            .await
+            .map_err(|e| AppError::new(format!("드라이버 다운로드 실패: {e} (폐쇄망이면 jar를 직접 추가하세요)"), m))?;
+        out.push(dest.display().to_string());
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn driver_import(db: State<'_, Db>, kind: String, path: String) -> Result<String, AppError> {
+    drivers::def(&kind).ok_or_else(|| AppError::new("알 수 없는 드라이버입니다.", &kind))?;
+    let p = PathBuf::from(&path);
+    if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("jar")) {
+        return Err(AppError::new("jar 파일만 추가할 수 있습니다.", &path));
+    }
+    drivers::import(&db.user_driver_dir(), &kind, &p)
+        .map(|d| d.display().to_string())
+        .map_err(|e| AppError::new("jar 파일을 복사하지 못했습니다.", e))
+}
+
+#[tauri::command]
+pub fn driver_remove(db: State<'_, Db>, path: String) -> Result<(), AppError> {
+    let p = PathBuf::from(&path);
+    let base = db.user_driver_dir();
+    // Only jars inside the user driver folder can be removed (bundled ones stay).
+    let ok = p.canonicalize().ok().zip(base.canonicalize().ok()).is_some_and(|(p, b)| p.starts_with(b));
+    if !ok {
+        return Err(AppError::new("앱에 포함된 드라이버는 지울 수 없습니다.", &path));
+    }
+    std::fs::remove_file(&p).map_err(|e| AppError::new("파일을 지우지 못했습니다.", e))
+}
+
+#[tauri::command]
+pub async fn driver_check(db: State<'_, Db>, kind: String) -> Result<String, AppError> {
+    let d = drivers::def(&kind).ok_or_else(|| AppError::new("알 수 없는 드라이버입니다.", &kind))?;
+    let jars: Vec<String> = drivers::jars(&db.driver_dirs, &kind).iter().map(|p| p.display().to_string()).collect();
+    if jars.is_empty() {
+        return Err(AppError::new("드라이버 jar가 없습니다.", &kind));
+    }
+    db.bridge.call("check_driver", json!({ "jars": jars, "className": d.class_name })).await.map(|v| v.as_str().unwrap_or("").to_string()).map_err(|e| AppError::new(e, "check"))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeStatus {
+    java: Option<String>,
+    version: Option<String>,
+    error: Option<String>,
+    running: bool,
+}
+
+#[tauri::command]
+pub async fn bridge_status(db: State<'_, Db>) -> Result<BridgeStatus, AppError> {
+    let java = db.bridge.java_path().map(|p| p.display().to_string());
+    let (version, error) = match db.bridge.call("ping", json!({})).await {
+        Ok(v) => (v.as_str().map(str::to_string), None),
+        Err(e) => (None, Some(e)),
+    };
+    Ok(BridgeStatus { java, version, error, running: db.bridge.running().await })
+}
+
+#[tauri::command]
+pub async fn bridge_restart(db: State<'_, Db>, app: AppHandle) -> Result<(), AppError> {
+    db.bridge.stop().await;
+    db.forget_all();
+    let _ = app.emit("bridge-exit", ());
+    Ok(())
+}
+
+// ---- connections ----
+
+#[tauri::command]
+pub fn conn_list(store: State<'_, Store>) -> Vec<ConnConfig> {
+    store.connections()
+}
+
+#[tauri::command]
+pub fn conn_save(store: State<'_, Store>, db: State<'_, Db>, config: ConnConfig, password: Option<String>) -> Result<ConnConfig, AppError> {
+    let c = store.save_connection(config)?;
+    match (c.save_password, password) {
+        (true, Some(p)) => db.secrets.save(&c.id, &p)?,
+        (false, _) => db.secrets.delete(&c.id)?,
+        _ => {}
+    }
+    Ok(c)
+}
+
+#[tauri::command]
+pub async fn conn_delete(store: State<'_, Store>, db: State<'_, Db>, id: String) -> Result<(), AppError> {
+    db.close(&id).await;
+    db.close(&crate::db::agent_key(&id)).await;
+    let _ = db.secrets.delete(&id);
+    store.delete_connection(&id)
+}
+
+#[tauri::command]
+pub fn conn_reorder(store: State<'_, Store>, ids: Vec<String>) -> Result<(), AppError> {
+    store.reorder(&ids)
+}
+
+#[tauri::command]
+pub async fn conn_test(db: State<'_, Db>, config: ConnConfig, password: Option<String>) -> Result<Value, AppError> {
+    let key = format!("test:{}", crate::store::new_id());
+    let pw = password.or_else(|| (!config.id.is_empty()).then(|| db.secrets.get_blocking_safe(&config.id)).flatten());
+    let r = db.open(&key, &config, Some(pw.unwrap_or_default()), true).await;
+    db.close(&key).await;
+    r.map(|o| o.info)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenResult {
+    need_password: bool,
+    open: Option<OpenInfo>,
+}
+
+#[tauri::command]
+pub async fn conn_open(store: State<'_, Store>, db: State<'_, Db>, id: String, password: Option<String>, save_password: Option<bool>) -> Result<OpenResult, AppError> {
+    let cfg = store.connection(&id).ok_or_else(|| AppError::new("연결 정보를 찾을 수 없습니다.", &id))?;
+    if password.is_none() && !cfg.user.is_empty() && db.secrets.get_blocking_safe(&id).is_none() {
+        return Ok(OpenResult { need_password: true, open: None });
+    }
+    let o = db.open(&id, &cfg, password.clone(), cfg.auto_commit || cfg.read_only).await?;
+    if save_password == Some(true)
+        && let Some(p) = password
+    {
+        let mut c = cfg.clone();
+        c.save_password = true;
+        store.save_connection(c)?;
+        db.secrets.save(&id, &p)?;
+    }
+    Ok(OpenResult { need_password: false, open: Some(o) })
+}
+
+#[tauri::command]
+pub async fn conn_close(db: State<'_, Db>, id: String) -> Result<(), AppError> {
+    db.close(&id).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn conn_open_list(db: State<'_, Db>) -> Vec<OpenInfo> {
+    db.open_list()
+}
+
+// ---- SQL ----
+
+fn cfg_of(store: &Store, id: &str) -> Result<ConnConfig, AppError> {
+    store.connection(id).ok_or_else(|| AppError::new("연결 정보를 찾을 수 없습니다.", id))
+}
+
+#[tauri::command]
+pub fn sql_analyze(kind: String, sql: String) -> Vec<Statement> {
+    guard::analyze(&sql, guard::Dialect::from_kind(&kind))
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Progress {
+    conn_id: String,
+    index: usize,
+    total: usize,
+}
+
+#[tauri::command]
+pub async fn sql_execute(
+    app: AppHandle,
+    store: State<'_, Store>,
+    db: State<'_, Db>,
+    id: String,
+    sql: String,
+    confirmed: bool,
+    max_rows: Option<u32>,
+) -> Result<Outcome, AppError> {
+    let cfg = cfg_of(&store, &id)?;
+    let st = store.settings();
+    let statements = guard::analyze(&sql, crate::db::dialect(&cfg));
+    if statements.is_empty() {
+        return Err(AppError::new("실행할 SQL이 없습니다.", "empty"));
+    }
+    if let Some(o) = db.check(&cfg, &st, &statements) {
+        // A blocked statement never runs, even when "confirmed".
+        if matches!(o, Outcome::Blocked { .. }) || !confirmed {
+            return Ok(o);
+        }
+    }
+    let conn_id = id.clone();
+    db.run(&id, &cfg, &statements, max_rows.unwrap_or(st.max_rows), st.query_timeout_sec, st.stop_on_error, "ui", |index, total| {
+        if total > 1 {
+            let _ = app.emit("exec-progress", Progress { conn_id: conn_id.clone(), index, total });
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sql_cancel(db: State<'_, Db>, id: String) -> Result<bool, AppError> {
+    Ok(db.cancel(&id).await)
+}
+
+#[tauri::command]
+pub async fn sql_fetch(db: State<'_, Db>, id: String, max_rows: u32) -> Result<Value, AppError> {
+    db.call(&id, "fetch", json!({ "maxRows": max_rows })).await
+}
+
+#[tauri::command]
+pub async fn tx_set_autocommit(db: State<'_, Db>, id: String, value: bool) -> Result<bool, AppError> {
+    db.set_auto_commit(&id, value).await
+}
+
+#[tauri::command]
+pub async fn tx_end(db: State<'_, Db>, id: String, commit: bool) -> Result<(), AppError> {
+    db.end_tx(&id, commit).await
+}
+
+#[tauri::command]
+pub async fn meta(db: State<'_, Db>, id: String, op: String, params: Value) -> Result<Value, AppError> {
+    let params = if params.is_object() { params } else { json!({}) };
+    db.meta(&id, &op, params).await
+}
+
+#[tauri::command]
+pub async fn meta_ddl(store: State<'_, Store>, db: State<'_, Db>, id: String, catalog: String, schema: String, table: String, view: bool) -> Result<String, AppError> {
+    let cfg = cfg_of(&store, &id)?;
+    db.ddl(&id, &cfg.kind, &catalog, &schema, &table, view).await
+}
+
+// ---- history & files ----
+
+#[tauri::command]
+pub fn history_list(db: State<'_, Db>, limit: Option<usize>, conn_id: Option<String>, query: Option<String>) -> Vec<Entry> {
+    db.history.list(limit.unwrap_or(300).min(5000), conn_id.as_deref(), query.as_deref())
+}
+
+#[tauri::command]
+pub fn history_clear(db: State<'_, Db>) {
+    db.history.clear();
+}
+
+#[tauri::command]
+pub fn file_write(path: String, content: String, bom: Option<bool>) -> Result<(), AppError> {
+    let mut bytes = Vec::with_capacity(content.len() + 3);
+    if bom == Some(true) {
+        bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    }
+    bytes.extend_from_slice(content.as_bytes());
+    std::fs::write(&path, bytes).map_err(|e| AppError::new("파일을 저장하지 못했습니다.", e))
+}
+
+#[tauri::command]
+pub fn file_read(path: String) -> Result<String, AppError> {
+    let b = std::fs::read(&path).map_err(|e| AppError::new("파일을 읽지 못했습니다.", e))?;
+    if b.len() > 20 * 1024 * 1024 {
+        return Err(AppError::new("20MB보다 큰 파일은 열 수 없습니다.", path));
+    }
+    let b = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b);
+    Ok(String::from_utf8_lossy(b).into_owned())
+}

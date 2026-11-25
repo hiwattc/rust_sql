@@ -1,0 +1,40 @@
+[package]
+name = "sqltree"
+version = "0.1.0"
+description = "JDBC-based SQL query tool with a danger guard and an MCP server for Claude Code"
+edition = "2024"
+
+[lib]
+name = "sqltree_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.7", features = [] }
+
+[dependencies]
+tauri = { version = "2.12", features = [] }
+tauri-plugin-dialog = "2.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "process"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+keyring = "4.2"
+ring = "0.17"
+rmcp = { version = "3.10.0", features = ["server", "macros", "transport-streamable-http-server"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "service"] }
+http-body-util = "0.1"
+http = "1"
+bytes = "1"
+tokio-util = "0.7"
+tower-service = "0.3"
+schemars = "1.2.3"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

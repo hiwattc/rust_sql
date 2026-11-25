@@ -1,0 +1,32 @@
+# sqltree 샘플 DB (OrbStack/Docker). 모든 계정 비밀번호: Sample#2026
+#   docker compose -f samples/docker-compose.yml up -d     → 이후 samples/setup.sh 로 SQL Server·Oracle 데이터 적재
+name: sqltree-samples
+services:
+  mysql:
+    image: mysql:8.4
+    environment: { MYSQL_ROOT_PASSWORD: "Sample#2026", MYSQL_DATABASE: shop, MYSQL_USER: shop, MYSQL_PASSWORD: "Sample#2026" }
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_0900_ai_ci"]
+    ports: ["127.0.0.1:23306:3306"]
+    volumes: ["./init/mysql.sql:/docker-entrypoint-initdb.d/01-shop.sql:ro"]
+  mariadb:
+    image: mariadb:11
+    environment: { MARIADB_ROOT_PASSWORD: "Sample#2026", MARIADB_DATABASE: shop, MARIADB_USER: shop, MARIADB_PASSWORD: "Sample#2026" }
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+    ports: ["127.0.0.1:23307:3306"]
+    volumes: ["./init/mariadb.sql:/docker-entrypoint-initdb.d/01-shop.sql:ro"]
+  postgres:
+    image: postgres:16
+    environment: { POSTGRES_DB: shop, POSTGRES_USER: shop, POSTGRES_PASSWORD: "Sample#2026" }
+    ports: ["127.0.0.1:25432:5432"]
+    volumes: ["./init/postgresql.sql:/docker-entrypoint-initdb.d/01-shop.sql:ro"]
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    platform: linux/amd64
+    environment: { ACCEPT_EULA: "Y", MSSQL_SA_PASSWORD: "Sample#2026" }
+    ports: ["127.0.0.1:21433:1433"]
+    volumes: ["./init/mssql.sql:/init/mssql.sql:ro"]
+  oracle:
+    image: gvenzl/oracle-free:23-slim-faststart
+    environment: { ORACLE_PASSWORD: "Sample#2026", APP_USER: app, APP_USER_PASSWORD: "Sample#2026" }
+    ports: ["127.0.0.1:21521:1521"]
+    volumes: ["./init/oracle.sql:/init/oracle.sql:ro"]
