@@ -5,6 +5,8 @@ import type { Column } from "./ipc";
 import { copyText, h, showMenu } from "./util";
 
 const RH = 24;
+/** Browsers cap element height (~33.5M px in WebKit), so past this the scrollbar is scaled. */
+const MAX_H = 15_000_000;
 const NUM_W = 52;
 
 type Row = (string | null)[];
@@ -80,7 +82,8 @@ export class Grid {
   }
 
   append(rows: Row[], hasMore: boolean) {
-    this.rows.push(...rows);
+    // No push(...rows): spreading tens of thousands of arguments overflows the stack in WebKit.
+    for (const r of rows) this.rows.push(r);
     this.hasMore = hasMore;
     this.recompute();
   }
@@ -110,7 +113,7 @@ export class Grid {
       });
     }
     this.view = idx;
-    this.spacer.style.height = `${this.view.length * RH}px`;
+    this.spacer.style.height = `${Math.min(this.view.length * RH, MAX_H)}px`;
     this.spacer.style.width = `${this.totalWidth()}px`;
     this.render();
   }
@@ -186,8 +189,27 @@ export class Grid {
     return r >= r1 && r <= r2 && c >= c1 && c <= c2;
   }
 
+  /** Virtual px per scrolled px (1 unless the row count exceeds MAX_H). */
+  private ratio() {
+    const full = this.view.length * RH;
+    if (full <= MAX_H) return 1;
+    const vh = this.scroller.clientHeight || 400;
+    return (full - vh) / Math.max(1, MAX_H - vh);
+  }
+
+  /** Scroll position in virtual (unscaled) px. */
+  private vTop() {
+    return this.scroller.scrollTop * this.ratio();
+  }
+
+  private setVTop(v: number) {
+    this.scroller.scrollTop = v / this.ratio();
+  }
+
   private render() {
-    const top = this.scroller.scrollTop;
+    const top = this.vTop();
+    // Rows are placed relative to the real scroll position so a scaled scrollbar still lines up.
+    const shift = this.scroller.scrollTop - top;
     const hgt = this.scroller.clientHeight || 400;
     const start = Math.max(0, Math.floor(top / RH) - 8);
     const end = Math.min(this.view.length, Math.ceil((top + hgt) / RH) + 8);
@@ -195,7 +217,7 @@ export class Grid {
     for (let vi = start; vi < end; vi++) {
       const ri = this.view[vi];
       const row = this.rows[ri];
-      parts.push(`<div class="gr${vi % 2 ? " alt" : ""}" style="top:${vi * RH}px" data-v="${vi}"><div class="gc gc-num" style="width:${NUM_W}px" data-c="-1">${ri + 1}</div>`);
+      parts.push(`<div class="gr${vi % 2 ? " alt" : ""}" style="top:${vi * RH + shift}px" data-v="${vi}"><div class="gc gc-num" style="width:${NUM_W}px" data-c="-1">${ri + 1}</div>`);
       for (let c = 0; c < this.columns.length; c++) {
         const v = row[c];
         const cls = `gc${v === null ? " null" : ""}${this.columns[c].numeric ? " num" : ""}${this.inSel(vi, c) ? " sel" : ""}`;
@@ -339,8 +361,9 @@ export class Grid {
     if (!e.shiftKey) this.anchor = [r, c];
     // Keep the focused cell in view.
     const y = r * RH;
-    if (y < this.scroller.scrollTop + RH) this.scroller.scrollTop = Math.max(0, y - RH);
-    else if (y + RH > this.scroller.scrollTop + this.scroller.clientHeight) this.scroller.scrollTop = y + 2 * RH - this.scroller.clientHeight;
+    const top = this.vTop();
+    if (y < top + RH) this.setVTop(Math.max(0, y - RH));
+    else if (y + RH > top + this.scroller.clientHeight) this.setVTop(y + 2 * RH - this.scroller.clientHeight);
     let x = NUM_W;
     for (let k = 0; k < c; k++) x += this.widths[k];
     if (x < this.scroller.scrollLeft + NUM_W) this.scroller.scrollLeft = x - NUM_W;

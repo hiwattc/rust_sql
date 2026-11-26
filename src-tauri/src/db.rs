@@ -116,7 +116,7 @@ impl Db {
         }
         let password = match password {
             Some(p) => Some(p),
-            None => self.secrets.get_blocking_safe(&cfg.id),
+            None => self.secrets.get(&cfg.id),
         };
         let mut props = drivers::default_props(&cfg.kind);
         props.extend(cfg.props.clone());

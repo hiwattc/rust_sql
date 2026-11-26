@@ -24,6 +24,7 @@ export interface ConnConfig {
   savePassword: boolean;
   initSql: string;
   mcpAllowed: boolean;
+  favorite: boolean;
 }
 
 export interface Settings {
@@ -145,6 +146,12 @@ export interface MetaTable {
   remarks: string | null;
 }
 
+export interface VaultStatus {
+  exists: boolean;
+  unlocked: boolean;
+  count: number;
+}
+
 export const api = {
   appInfo: () => invoke<{ name: string; version: string; os: string; configDir: string }>("app_info"),
   settingsGet: () => invoke<Settings>("settings_get"),
@@ -156,7 +163,24 @@ export const api = {
   driverCheck: (kind: string) => invoke<string>("driver_check", { kind }),
   bridgeStatus: () => invoke<{ java: string | null; version: string | null; error: string | null; running: boolean }>("bridge_status"),
   bridgeRestart: () => invoke<void>("bridge_restart"),
+  dbeaverDefaultDir: () => invoke<string | null>("dbeaver_default_dir"),
+  dbeaverPreview: (path: string) => invoke<{ items: import("./dbeaver").DbeaverItem[]; skipped: number }>("dbeaver_preview", { path }),
+  dbeaverImport: (path: string, ids: string[], withPasswords: boolean) => invoke<{ imported: number; passwords: number }>("dbeaver_import", { path, ids, withPasswords }),
+  dbeaverExport: (path: string, ids: string[]) => invoke<number>("dbeaver_export", { path, ids }),
+  mcpCancel: (connId: string) => invoke<boolean>("mcp_cancel", { connId }),
+  vaultStatus: () => invoke<VaultStatus>("vault_status"),
+  vaultCreate: (master: string, importLegacy: boolean) => invoke<number>("vault_create", { master, import: importLegacy }),
+  vaultUnlock: (master: string) => invoke<void>("vault_unlock", { master }),
+  vaultLock: () => invoke<void>("vault_lock"),
+  vaultChange: (old: string, next: string) => invoke<void>("vault_change", { old, new: next }),
+  vaultReset: () => invoke<void>("vault_reset"),
   connList: () => invoke<ConnConfig[]>("conn_list"),
+  folderList: () => invoke<string[]>("folder_list"),
+  folderCreate: (path: string) => invoke<string>("folder_create", { path }),
+  folderRename: (from: string, to: string) => invoke<string>("folder_rename", { from, to }),
+  folderDelete: (path: string) => invoke<void>("folder_delete", { path }),
+  connMove: (ids: string[], folder: string) => invoke<void>("conn_move", { ids, folder }),
+  connFavorite: (id: string, favorite: boolean) => invoke<void>("conn_favorite", { id, favorite }),
   connSave: (config: ConnConfig, password: string | null) => invoke<ConnConfig>("conn_save", { config, password }),
   connDelete: (id: string) => invoke<void>("conn_delete", { id }),
   connReorder: (ids: string[]) => invoke<void>("conn_reorder", { ids }),
@@ -173,8 +197,9 @@ export const api = {
   txEnd: (id: string, commit: boolean) => invoke<void>("tx_end", { id, commit }),
   meta: <T>(id: string, op: string, params: Record<string, unknown> = {}) => invoke<T>("meta", { id, op, params }),
   metaDdl: (id: string, catalog: string, schema: string, table: string, view: boolean) => invoke<string>("meta_ddl", { id, catalog, schema, table, view }),
-  historyList: (limit: number, connId: string | null, query: string | null) => invoke<HistoryEntry[]>("history_list", { limit, connId, query }),
-  historyClear: () => invoke<void>("history_clear"),
+  historyList: (limit: number, connId: string | null, source: string | null, query: string | null) => invoke<HistoryEntry[]>("history_list", { limit, connId, source, query }),
+  historyStats: () => invoke<{ connId: string; connName: string; count: number; lastTs: number }[]>("history_stats"),
+  historyClear: (connId: string | null) => invoke<void>("history_clear", { connId }),
   fileWrite: (path: string, content: string, bom = false) => invoke<void>("file_write", { path, content, bom }),
   fileRead: (path: string) => invoke<string>("file_read", { path }),
   mcpApply: () => invoke<{ running: boolean; port: number; url: string }>("mcp_apply"),

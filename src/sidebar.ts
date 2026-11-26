@@ -1,10 +1,11 @@
-// Left panel: saved connections (grouped by folder) and, for open ones, the object tree
-// (schemas / databases → tables & views → columns).
+// Left panel: saved connections in a folder tree (nested folders, drag & drop, favorites) and,
+// for open ones, the object tree (schemas / databases → tables & views → columns).
 import { api, KIND_LABEL, schemaMode, type ConnConfig, type MetaColumn, type MetaTable } from "./ipc";
 import { addColumns, closeConn, defaultScope, ensureOpen, ident, qualified, selectTop } from "./conns";
-import { confirmSimple, connectionDialog, textViewer } from "./dialogs";
+import { btn, confirmSimple, connectionDialog, modal, promptText, textViewer } from "./dialogs";
 import { conn, on, reloadConns, state } from "./state";
 import { activate, allTabs, insertSql, newTab } from "./workspace";
+import { historyDialog } from "./panels";
 import { clear, copyText, errText, h, icon, showMenu, toast } from "./util";
 
 const expanded = new Set<string>();
@@ -16,6 +17,20 @@ const failed = new Map<string, string>();
 const connecting = new Set<string>();
 let treeEl: HTMLElement;
 let filter = "";
+/** ☆ filter: only favorite connections, inside their folders. */
+let favOnly = localStorage.getItem("sqltree.favOnly") === "1";
+let favBtn: HTMLButtonElement;
+let dragging: { type: "conn"; id: string } | { type: "folder"; path: string } | null = null; // set once the pointer has moved
+
+const baseName = (p: string) => p.slice(p.lastIndexOf("/") + 1);
+const parentOf = (p: string) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
+const normFolder = (p: string) =>
+  p
+    .split("/")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join("/");
+const join = (parent: string, name: string) => normFolder(parent ? `${parent}/${name}` : name);
 
 export function initSidebar(root: HTMLElement) {
   const search = h("input", { class: "input input-sm side-search", placeholder: "연결·테이블 검색", spellcheck: false });
@@ -30,12 +45,25 @@ export function initSidebar(root: HTMLElement) {
       { class: "side-head" },
       h("span", { class: "side-title" }, "연결"),
       h("div", { class: "grow" }),
+      (favBtn = h("button", { class: "icon-btn fav-toggle", onclick: () => setFavOnly(!favOnly) })),
+      h("button", { class: "icon-btn", title: "새 폴더", onclick: () => newFolder("") }, icon("folderPlus")),
       h("button", { class: "icon-btn", title: "새로고침", onclick: () => refreshAll() }, icon("refresh")),
       h("button", { class: "icon-btn", title: "새 연결", onclick: () => addConn() }, icon("plus")),
     ),
     h("div", { class: "side-search-wrap" }, search),
     treeEl,
   );
+  paintFavBtn();
+  initDrop();
+  // Empty area of the tree: new folder / connection at the top level.
+  treeEl.addEventListener("contextmenu", (e) => {
+    if ((e.target as HTMLElement).closest(".node")) return;
+    e.preventDefault();
+    showMenu(e.clientX, e.clientY, [
+      { label: "새 폴더…", action: () => newFolder("") },
+      { label: "새 연결…", action: () => addConn() },
+    ]);
+  });
   on("conns", paint);
   on("open", () => {
     // Forget the tree of connections that closed.
@@ -45,6 +73,254 @@ export function initSidebar(root: HTMLElement) {
   on("connecting", (id) => (connecting.add(id as string), paint()));
   on("connecting-done", (id) => (connecting.delete(id as string), paint()));
   paint();
+}
+
+function paintFavBtn() {
+  favBtn.classList.toggle("on", favOnly);
+  favBtn.title = favOnly ? "즐겨찾기만 보는 중 — 눌러서 전체 보기" : "즐겨찾기만 보기";
+  favBtn.replaceChildren(icon(favOnly ? "starFill" : "star"));
+}
+
+function setFavOnly(on: boolean) {
+  favOnly = on;
+  localStorage.setItem("sqltree.favOnly", on ? "1" : "0");
+  paintFavBtn();
+  paint();
+}
+
+async function toggleFavorite(c: ConnConfig) {
+  const next = !c.favorite;
+  c.favorite = next;
+  paint();
+  try {
+    await api.connFavorite(c.id, next);
+  } catch (e) {
+    c.favorite = !next;
+    paint();
+    toast(errText(e), "error");
+  }
+}
+
+async function newFolder(parent: string) {
+  const name = await promptText("새 폴더", parent ? `'${parent}' 안에 만들 폴더 이름 (/ 로 여러 단계)` : "폴더 이름 (/ 로 여러 단계, 예: 운영/주문)");
+  if (!name?.trim()) return;
+  try {
+    const p = await api.folderCreate(join(parent, name));
+    // Show it: open the folder and its parents.
+    for (let q = p; q; q = parentOf(q)) expanded.delete(`f:${q}:closed`);
+    await reloadConns();
+  } catch (e) {
+    toast(errText(e), "error");
+  }
+}
+
+async function renameFolder(path: string) {
+  const name = await promptText("폴더 이름 바꾸기", "새 이름", baseName(path));
+  if (!name?.trim() || normFolder(name) === baseName(path)) return;
+  await moveFolder(path, join(parentOf(path), name));
+}
+
+async function moveFolder(path: string, to: string) {
+  try {
+    const wasClosed = expanded.has(`f:${path}:closed`);
+    const p = await api.folderRename(path, to);
+    if (wasClosed) expanded.add(`f:${p}:closed`);
+    await reloadConns();
+  } catch (e) {
+    toast(errText(e), "error");
+  }
+}
+
+async function moveConn(c: ConnConfig, folder: string) {
+  try {
+    await api.connMove([c.id], folder);
+    for (let q = folder; q; q = parentOf(q)) expanded.delete(`f:${q}:closed`);
+    await reloadConns();
+  } catch (e) {
+    toast(errText(e), "error");
+  }
+}
+
+async function deleteFolder(path: string) {
+  const n = state.conns.filter((c) => normFolder(c.folder) === path || normFolder(c.folder).startsWith(path + "/")).length;
+  const subs = state.folders.filter((f) => f.startsWith(path + "/")).length;
+  const where = parentOf(path) ? `'${parentOf(path)}'` : "최상위";
+  const msg = n || subs ? `'${path}' 폴더를 삭제합니다.\n안에 있는 연결 ${n}개${subs ? `와 하위 폴더 ${subs}개` : ""}는 ${where}로 옮겨집니다 (연결은 지워지지 않습니다).` : `빈 폴더 '${path}'를 삭제합니다.`;
+  if (!(await confirmSimple("폴더 삭제", msg, "삭제", true))) return;
+  try {
+    await api.folderDelete(path);
+    await reloadConns();
+  } catch (e) {
+    toast(errText(e), "error");
+  }
+}
+
+/** Folder picker for "이동…" (keyboard alternative to drag & drop). `exclude`: a folder being moved. */
+function pickFolder(title: string, current: string, exclude?: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    const sel = h("select", { class: "input", size: 12 });
+    const opts = ["", ...state.folders].filter((f) => !exclude || (f !== exclude && !f.startsWith(exclude + "/")));
+    for (const f of opts) {
+      const depth = f ? f.split("/").length : 0;
+      sel.append(h("option", { value: f, selected: f === current }, f ? `${"\u00a0\u00a0\u00a0".repeat(depth - 1)}📁 ${baseName(f)}` : "(최상위)"));
+    }
+    const m = modal(title, h("div", { class: "form" }, sel), [btn("취소", "btn-ghost", () => done(null)), btn("이동", "btn-primary", () => done(sel.value))], { width: 380, onCancel: () => done(null) });
+    sel.addEventListener("dblclick", () => done(sel.value));
+    let settled = false;
+    function done(v: string | null) {
+      if (settled) return;
+      settled = true;
+      m.close();
+      resolve(v);
+    }
+    setTimeout(() => sel.focus(), 30);
+  });
+}
+
+function folderMenu(e: MouseEvent, path: string) {
+  e.preventDefault();
+  e.stopPropagation();
+  showMenu(e.clientX, e.clientY, [
+    { label: "이 폴더에 새 연결…", action: () => connectionDialog(undefined, false, { folder: path }) },
+    { label: "하위 폴더 만들기…", action: () => newFolder(path) },
+    { sep: true, label: "" },
+    { label: "이름 바꾸기…", action: () => renameFolder(path) },
+    {
+      label: "다른 폴더로 이동…",
+      action: async () => {
+        const to = await pickFolder(`'${baseName(path)}' 폴더 이동`, parentOf(path), path);
+        if (to !== null && to !== parentOf(path)) moveFolder(path, join(to, baseName(path)));
+      },
+    },
+    { sep: true, label: "" },
+    { label: "삭제…", danger: true, action: () => deleteFolder(path) },
+  ]);
+}
+
+/**
+ * Drag & drop with plain mouse events (works the same in every webview): press on a
+ * connection or folder row, move a few pixels, drop on
+ * - a folder row → into that folder,
+ * - a connection row → into that connection's folder,
+ * - the empty area of the tree → top level.
+ * Esc cancels. The tree scrolls when dragging near its top/bottom edge.
+ */
+type DragItem = { type: "conn"; id: string } | { type: "folder"; path: string };
+let press: { x: number; y: number; what: DragItem; label: string } | null = null;
+let ghost: HTMLElement | null = null;
+let dropTarget: string | null = null; // folder path ("" = top level), null = not droppable here
+let scrollTimer = 0;
+let suppressClick = false;
+
+function dropAllowed(what: DragItem, folder: string) {
+  if (what.type === "conn") {
+    const c = conn(what.id);
+    return !!c && normFolder(c.folder) !== folder;
+  }
+  const p = what.path;
+  return folder !== p && !folder.startsWith(p + "/") && parentOf(p) !== folder;
+}
+
+function clearMarks() {
+  treeEl.querySelectorAll(".drop-on").forEach((n) => n.classList.remove("drop-on"));
+  treeEl.classList.remove("drop-root");
+}
+
+function endDrag() {
+  press = null;
+  dragging = null;
+  dropTarget = null;
+  ghost?.remove();
+  ghost = null;
+  clearInterval(scrollTimer);
+  scrollTimer = 0;
+  clearMarks();
+  document.body.classList.remove("tree-dragging");
+}
+
+function trackTarget(x: number, y: number) {
+  clearMarks();
+  dropTarget = null;
+  if (!dragging) return;
+  const under = document.elementFromPoint(x, y) as HTMLElement | null;
+  if (!under || !treeEl.contains(under)) return;
+  const n = under.closest<HTMLElement>("[data-drop]");
+  const folder = n?.dataset.drop ?? "";
+  if (!dropAllowed(dragging, folder)) return;
+  dropTarget = folder;
+  const folderRow = folder ? treeEl.querySelector<HTMLElement>(`.node.folder[data-drop="${CSS.escape(folder)}"]`) : null;
+  if (folderRow) folderRow.classList.add("drop-on");
+  else treeEl.classList.add("drop-root");
+}
+
+function initDrop() {
+  let last = { x: 0, y: 0 };
+  document.addEventListener("mousemove", (e) => {
+    if (!press) return;
+    last = { x: e.clientX, y: e.clientY };
+    if (!dragging) {
+      if (Math.hypot(e.clientX - press.x, e.clientY - press.y) < 5) return;
+      dragging = press.what;
+      ghost = h("div", { class: "tree-ghost" }, icon(press.what.type === "folder" ? "folder" : "db"), press.label);
+      document.body.append(ghost);
+      document.body.classList.add("tree-dragging");
+      // Auto-scroll near the edges while the pointer rests there.
+      scrollTimer = window.setInterval(() => {
+        const r = treeEl.getBoundingClientRect();
+        const edge = 28;
+        if (last.y < r.top + edge && last.y > r.top - 40) treeEl.scrollTop -= 12;
+        else if (last.y > r.bottom - edge && last.y < r.bottom + 40) treeEl.scrollTop += 12;
+        else return;
+        trackTarget(last.x, last.y);
+      }, 30);
+    }
+    e.preventDefault();
+    ghost!.style.transform = `translate(${e.clientX + 12}px, ${e.clientY + 8}px)`;
+    trackTarget(e.clientX, e.clientY);
+  });
+  document.addEventListener("mouseup", () => {
+    if (!press) return;
+    const what = dragging;
+    const target = dropTarget;
+    if (what) suppressClick = true; // the click that follows a drag must not toggle the row
+    endDrag();
+    if (!what || target === null) return;
+    if (what.type === "conn") {
+      const c = conn(what.id);
+      if (c) moveConn(c, target);
+    } else moveFolder(what.path, join(target, baseName(what.path)));
+  });
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.key === "Escape" && press) {
+        if (dragging) e.stopPropagation();
+        endDrag();
+      }
+    },
+    true,
+  );
+  treeEl.addEventListener(
+    "click",
+    (e) => {
+      if (!suppressClick) return;
+      suppressClick = false;
+      e.stopPropagation();
+      e.preventDefault();
+    },
+    true,
+  );
+  // A drag that ended outside the window: no mouseup reaches us.
+  window.addEventListener("blur", endDrag);
+}
+
+function makeDraggable(el: HTMLElement, what: DragItem) {
+  el.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || (e.target as HTMLElement).closest(".star-btn")) return;
+    suppressClick = false;
+    const label = what.type === "conn" ? (conn(what.id)?.name ?? "") : baseName(what.path);
+    press = { x: e.clientX, y: e.clientY, what, label };
+  });
 }
 
 async function addConn() {
@@ -158,8 +434,17 @@ function connMenu(e: MouseEvent, c: ConnConfig) {
   const isOpen = state.open.has(c.id);
   showMenu(e.clientX, e.clientY, [
     isOpen ? { label: "연결 해제", action: () => closeConn(c.id) } : { label: "연결", action: () => openConnTab(c) },
+    { label: c.favorite ? "즐겨찾기 해제" : "즐겨찾기 추가", action: () => toggleFavorite(c) },
+    {
+      label: "폴더로 이동…",
+      action: async () => {
+        const to = await pickFolder(`'${c.name}' 이동`, normFolder(c.folder));
+        if (to !== null && to !== normFolder(c.folder)) moveConn(c, to);
+      },
+    },
     { label: "새 SQL 편집기", action: async () => (await ensureOpen(c.id)) && newTab({ connId: c.id }) },
     { label: "새로고침", disabled: !isOpen, action: () => (dropCache(c.id), loadSchemas(c)) },
+    { label: "쿼리 기록…", action: () => historyDialog((sql, id) => insertSql(sql, id || c.id), { connId: c.id }) },
     { sep: true, label: "" },
     { label: "편집…", action: () => connectionDialog(c) },
     { label: "복제…", action: () => connectionDialog(c, true) },
@@ -258,30 +543,85 @@ function paint() {
   if (!treeEl) return;
   const scroll = treeEl.scrollTop;
   clear(treeEl);
-  if (!state.conns.length) {
+  if (!state.conns.length && !state.folders.length) {
     treeEl.append(h("div", { class: "side-empty" }, h("div", null, "저장된 연결이 없습니다."), h("button", { class: "btn btn-primary btn-sm", onclick: () => addConn() }, "+ 새 연결")));
     return;
   }
-  const groups = new Map<string, ConnConfig[]>();
-  for (const c of state.conns) {
-    const f = c.folder || "";
-    if (!groups.has(f)) groups.set(f, []);
-    groups.get(f)!.push(c);
+  // Folder tree: folder path → subfolders / connections.
+  const subs = new Map<string, string[]>();
+  for (const f of state.folders) {
+    const p = parentOf(f);
+    if (!subs.has(p)) subs.set(p, []);
+    subs.get(p)!.push(f);
   }
-  const folders = [...groups.keys()].sort((a, b) => (a === "" ? 1 : b === "" ? -1 : a.localeCompare(b)));
-  for (const f of folders) {
-    let depth = 0;
-    const list = groups.get(f)!;
-    if (f) {
-      const key = `f:${f}`;
-      const open = !expanded.has(`${key}:closed`);
-      treeEl.append(row(0, { label: [f, h("small", { class: "muted" }, ` ${list.length}`)], ic: icon("folder"), hasKids: true, open, cls: "folder", onToggle: () => toggle(`${key}:closed`) }));
-      if (!open) continue;
-      depth = 1;
+  for (const l of subs.values()) l.sort((a, b) => baseName(a).localeCompare(baseName(b)));
+  const byFolder = new Map<string, ConnConfig[]>();
+  for (const c of state.conns) {
+    const f = normFolder(c.folder);
+    if (!byFolder.has(f)) byFolder.set(f, []);
+    byFolder.get(f)!.push(c);
+  }
+  const filtering = !!filter || favOnly;
+  const counts = new Map<string, number>();
+  const count = (f: string): number => {
+    let n = counts.get(f);
+    if (n !== undefined) return n;
+    n = (byFolder.get(f) ?? []).filter(connShown).length;
+    for (const s of subs.get(f) ?? []) n += count(s);
+    counts.set(f, n);
+    return n;
+  };
+  let painted = 0;
+  const paintFolder = (path: string, depth: number) => {
+    for (const f of subs.get(path) ?? []) {
+      const n = count(f);
+      if (filtering && n === 0) continue;
+      const key = `f:${f}:closed`;
+      const open = filtering || !expanded.has(key);
+      const el = row(depth, {
+        label: [baseName(f), h("small", { class: "muted" }, ` ${n}`)],
+        ic: icon("folder"),
+        hasKids: true,
+        open,
+        cls: "folder",
+        title: f,
+        onToggle: () => toggle(key),
+        onMenu: (e) => folderMenu(e, f),
+      });
+      el.dataset.drop = f;
+      makeDraggable(el, { type: "folder", path: f });
+      treeEl.append(el);
+      painted++;
+      if (open) paintFolder(f, depth + 1);
     }
-    for (const c of list) paintConn(c, depth);
+    for (const c of byFolder.get(path) ?? []) {
+      if (!connShown(c)) continue;
+      paintConn(c, depth);
+      painted++;
+    }
+  };
+  paintFolder("", 0);
+  if (!painted) {
+    treeEl.append(
+      h(
+        "div",
+        { class: "side-empty" },
+        favOnly
+          ? h("div", null, "즐겨찾기한 연결이 없습니다.", h("br"), "연결 옆 ☆을 눌러 추가하세요.")
+          : h("div", null, filter ? "검색 결과가 없습니다." : "저장된 연결이 없습니다."),
+        favOnly ? h("button", { class: "btn btn-ghost btn-sm", onclick: () => setFavOnly(false) }, "전체 보기") : null,
+      ),
+    );
   }
   treeEl.scrollTop = scroll;
+}
+
+/** Whether a connection passes the ☆ filter and the search box (name, host, DB or a loaded table). */
+function connShown(c: ConnConfig) {
+  if (favOnly && !c.favorite) return false;
+  if (!filter) return true;
+  if (matches(c.name) || matches(c.host) || matches(c.database)) return true;
+  return [...tables.entries()].some(([k, l]) => k.startsWith(c.id + "\u0000") && l.some((t) => matches(t.name)));
 }
 
 function matches(s: string) {
@@ -293,34 +633,49 @@ function paintConn(c: ConnConfig, depth: number) {
   const isOpen = state.open.has(c.id);
   const tbls = [...tables.entries()].filter(([k]) => k.startsWith(c.id + "\u0000"));
   const tableHit = filter && tbls.some(([, l]) => l.some((t) => matches(t.name)));
-  if (filter && !matches(c.name) && !matches(c.host) && !matches(c.database) && !tableHit) return;
   const open = isOpen && (expanded.has(key) || !!tableHit);
-  treeEl.append(
-    row(depth, {
-      key,
-      label: [
-        h("span", { class: `env-dot env-dot-${c.env}`, title: c.env.toUpperCase() }),
-        h("span", { class: "conn-name" }, c.name),
-        h("small", { class: "kind-tag" }, KIND_LABEL[c.kind]),
-        connecting.has(c.id) ? h("small", { class: "muted" }, " 연결 중…") : null,
-        c.readOnly ? h("small", { class: "ro-tag" }, "RO") : null,
-      ],
-      ic: h("span", { class: `db-ic${isOpen ? " on" : ""}` }, icon("db")),
-      hasKids: true,
-      open,
-      cls: "conn",
-      title: `${c.user}@${c.host}:${c.port}/${c.database}`,
-      onToggle: async () => {
-        if (!isOpen) {
-          await openConnTab(c);
-          return;
-        }
-        toggle(key, () => !schemas.has(c.id) && loadSchemas(c));
+  const star = h(
+    "button",
+    {
+      class: `star-btn${c.favorite ? " on" : ""}`,
+      title: c.favorite ? "즐겨찾기 해제" : "즐겨찾기",
+      onmousedown: (e: MouseEvent) => e.stopPropagation(),
+      onclick: (e: MouseEvent) => {
+        e.stopPropagation();
+        toggleFavorite(c);
       },
-      onDbl: () => openConnTab(c),
-      onMenu: (e) => connMenu(e, c),
-    }),
+      ondblclick: (e: MouseEvent) => e.stopPropagation(),
+    },
+    icon(c.favorite ? "starFill" : "star"),
   );
+  const connRow = row(depth, {
+    key,
+    label: [
+      h("span", { class: `env-dot env-dot-${c.env}`, title: c.env.toUpperCase() }),
+      h("span", { class: "conn-name" }, c.name),
+      h("small", { class: "kind-tag" }, KIND_LABEL[c.kind]),
+      connecting.has(c.id) ? h("small", { class: "muted" }, " 연결 중…") : null,
+      c.readOnly ? h("small", { class: "ro-tag" }, "RO") : null,
+    ],
+    ic: h("span", { class: `db-ic${isOpen ? " on" : ""}` }, icon("db")),
+    hasKids: true,
+    open,
+    cls: "conn",
+    title: `${c.user}@${c.host}:${c.port}/${c.database}`,
+    onToggle: async () => {
+      if (!isOpen) {
+        await openConnTab(c);
+        return;
+      }
+      toggle(key, () => !schemas.has(c.id) && loadSchemas(c));
+    },
+    onDbl: () => openConnTab(c),
+    onMenu: (e) => connMenu(e, c),
+  });
+  connRow.append(star);
+  connRow.dataset.drop = normFolder(c.folder);
+  makeDraggable(connRow, { type: "conn", id: c.id });
+  treeEl.append(connRow);
   if (!open) return;
   const st = status(depth + 1, key);
   if (st) treeEl.append(st);

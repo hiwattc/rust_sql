@@ -4,6 +4,7 @@ import { btn, modal, pickJar, confirmSimple } from "./dialogs";
 import { emit, saveSettings, state } from "./state";
 import { THEMES, applyTheme } from "./themes";
 import { clear, copyText, errText, fmtMs, fmtTime, h, toast } from "./util";
+import { vaultSection } from "./vault";
 
 export function themePicker(onPick?: () => void) {
   return h(
@@ -46,14 +47,17 @@ export function themePicker(onPick?: () => void) {
 
 export async function mcpCommand(): Promise<string> {
   const token = await api.mcpToken(false);
-  return `claude mcp add --transport http sqltree http://127.0.0.1:${state.settings.mcpPort}/mcp --header "Authorization: Bearer ${token}"`;
+  // Removing first makes the command re-runnable (`add` fails when "sqltree" already exists, e.g. after
+  // a new token). `;` separates commands in zsh/bash and PowerShell alike.
+  return `claude mcp remove sqltree; claude mcp add --transport http sqltree http://127.0.0.1:${state.settings.mcpPort}/mcp --header "Authorization: Bearer ${token}"`;
 }
 
-export function settingsDialog(tab: "general" | "safety" | "ai" | "theme" = "general") {
+export function settingsDialog(tab: "general" | "safety" | "security" | "ai" | "theme" = "general") {
   const s: Settings = { ...state.settings };
   const tabs: [typeof tab, string][] = [
     ["general", "일반"],
     ["safety", "안전"],
+    ["security", "보안"],
     ["ai", "AI / MCP"],
     ["theme", "테마"],
   ];
@@ -90,7 +94,7 @@ export function settingsDialog(tab: "general" | "safety" | "ai" | "theme" = "gen
       check();
       pane.append(
         h("div", { class: "row" }, h("div", { class: "grow" }, field("UI 글자 크기", num("uiFontSize", 11, 18))), h("div", { class: "grow" }, field("편집기 글자 크기", num("editorFontSize", 10, 24)))),
-        h("div", { class: "row" }, h("div", { class: "grow" }, field("한 번에 가져올 행 수", num("maxRows", 10, 100000), "스크롤하면 다음 행을 이어서 가져옵니다.")), h("div", { class: "grow" }, field("쿼리 제한 시간(초)", num("queryTimeoutSec", 0, 86400), "0 = 제한 없음"))),
+        h("div", { class: "row" }, h("div", { class: "grow" }, field("기본 조회 최대 행 수", num("maxRows", 10, 100000), "처음에 이만큼 가져오고, 스크롤·더 가져오기로 이어서, 전체 조회로 끝까지 가져옵니다.")), h("div", { class: "grow" }, field("쿼리 제한 시간(초)", num("queryTimeoutSec", 0, 86400), "0 = 제한 없음"))),
         h("label", { class: "check" }, chk("stopOnError"), " 스크립트 실행 중 오류가 나면 멈춤"),
         field("Java 경로", java),
         h("div", { class: "row" }, st, h("div", { class: "grow" }), btn("다시 확인", "btn-ghost btn-sm", async () => {
@@ -128,10 +132,27 @@ export function settingsDialog(tab: "general" | "safety" | "ai" | "theme" = "gen
         field("변경(INSERT/UPDATE/DELETE) 확인", cw),
         h("label", { class: "check" }, chk("confirmDdl"), " 구조 변경(DDL)도 확인 (개발 DB 포함)"),
       );
+    } else if (t === "security") {
+      pane.append(vaultSection());
     } else if (t === "ai") {
       const status = await api.mcpStatus();
       const cmd = h("pre", { class: "cmd" }, "…");
-      mcpCommand().then((c) => (cmd.textContent = c.replace(/Bearer [0-9a-f]+/, "Bearer ••••••••")));
+      const tokenBox = h("input", { class: "input mono token-input", readonly: true, spellcheck: false }) as HTMLInputElement;
+      tokenBox.type = "password";
+      let shown = false;
+      const mask = (c: string) => (shown ? c : c.replace(/Bearer [0-9a-f]+/, "Bearer ••••••••"));
+      const refresh = async () => {
+        tokenBox.value = await api.mcpToken(false);
+        cmd.textContent = mask(await mcpCommand());
+      };
+      const eye = btn("보기", "btn-ghost btn-sm", () => {
+        shown = !shown;
+        tokenBox.type = shown ? "text" : "password";
+        eye.textContent = shown ? "숨기기" : "보기";
+        refresh();
+      });
+      tokenBox.addEventListener("focus", () => tokenBox.select());
+      refresh();
       const [tools] = await api.mcpTools();
       pane.append(
         h("label", { class: "check big" }, chk("mcpEnabled"), " MCP 서버 켜기 (Claude Code 등 AI 에이전트 연결)"),
@@ -140,16 +161,17 @@ export function settingsDialog(tab: "general" | "safety" | "ai" | "theme" = "gen
         h("label", { class: "check" }, chk("mcpAutoRead"), " AI의 조회(SELECT)는 승인 없이 실행"),
         h("label", { class: "check" }, chk("mcpBlockDangerProd"), " 운영(PRD) 연결에서 AI의 위험 문장은 거부 (편집기로만 넘김)"),
         h("div", { class: "muted small" }, "AI의 변경 문장은 항상 이 창에서 승인해야 실행됩니다. 연결마다 'AI(MCP) 사용 허용'을 끌 수 있습니다."),
-        h("div", { class: "field" }, h("span", null, "Claude Code 등록 명령"), cmd),
+        h("div", { class: "field" }, h("span", null, "토큰 (Bearer)"), h("div", { class: "row token-row" }, tokenBox, eye, btn("토큰 복사", "btn-ghost btn-sm", async () => copyText(await api.mcpToken(false), "토큰")))),
+        h("div", { class: "field" }, h("span", null, "Claude Code 등록 명령"), cmd, h("div", { class: "muted small" }, "프로젝트 폴더의 터미널에서 실행하세요. 기존 sqltree 등록은 지우고 다시 등록합니다(처음이면 'No MCP server' 메시지는 무시). 화면의 ••• 가 아니라 '명령 복사'로 복사하세요.")),
         h(
           "div",
           { class: "row" },
-          btn("명령 복사", "btn-primary btn-sm", async () => copyText(await mcpCommand())),
+          btn("명령 복사", "btn-primary btn-sm", async () => copyText(await mcpCommand(), "등록 명령")),
           btn("토큰 새로 만들기", "btn-ghost btn-sm", async () => {
             if (!(await confirmSimple("토큰 새로 만들기", "기존 토큰으로 등록한 에이전트는 다시 등록해야 합니다."))) return;
             await api.mcpToken(true);
             await api.mcpApply().catch(() => {});
-            cmd.textContent = (await mcpCommand()).replace(/Bearer [0-9a-f]+/, "Bearer ••••••••");
+            await refresh();
             toast("새 토큰을 만들었습니다.", "ok");
           }),
         ),
@@ -259,13 +281,56 @@ export function driversDialog() {
   );
 }
 
-export function historyDialog(onPick: (sql: string, connId: string) => void) {
+/** Query history. `opts.connId`: start filtered to that connection. */
+export function historyDialog(onPick: (sql: string, connId: string) => void, opts: { connId?: string } = {}) {
   const q = h("input", { class: "input", placeholder: "SQL 검색" });
-  const sel = h("select", { class: "input", style: "width:200px" }, h("option", { value: "" }, "모든 연결"), state.conns.map((c) => h("option", { value: c.id }, c.name)));
+  const src = h("select", { class: "input", style: "width:110px" }, h("option", { value: "" }, "전체"), h("option", { value: "ui" }, "편집기"), h("option", { value: "mcp" }, "AI"));
+  const connList = h("div", { class: "hist-conns" });
   const list = h("div", { class: "hist-list" });
+  const info = h("div", { class: "muted small" });
+  let connId = opts.connId ?? "";
+  const clearBtn = btn("", "btn-ghost", async () => {
+    const name = connId ? (state.conns.find((c) => c.id === connId)?.name ?? connId) : "";
+    const ok = await confirmSimple("기록 지우기", connId ? `'${name}' 연결의 쿼리 기록을 지웁니다.` : "모든 연결의 쿼리 기록을 지웁니다.", "지우기", true);
+    if (!ok) return;
+    await api.historyClear(connId || null);
+    if (connId) connId = "";
+    paintConns();
+    paint();
+  });
+  const paintConns = async () => {
+    const stats = await api.historyStats();
+    const total = stats.reduce((n, s) => n + s.count, 0);
+    const item = (id: string, label: string, count: number, extra?: Node | null) =>
+      h(
+        "button",
+        {
+          class: `hist-conn-item${id === connId ? " on" : ""}`,
+          title: label,
+          onclick: () => {
+            connId = id;
+            paintConns();
+            paint();
+          },
+        },
+        h("span", { class: "hist-conn-name" }, label),
+        extra ?? null,
+        h("small", { class: "muted" }, count.toLocaleString()),
+      );
+    clear(connList);
+    connList.append(item("", "모든 연결", total));
+    // The chosen connection stays listed even with no entries yet.
+    if (connId && !stats.some((s) => s.connId === connId)) stats.unshift({ connId, connName: state.conns.find((c) => c.id === connId)?.name ?? connId, count: 0, lastTs: 0 });
+    for (const s of stats) {
+      const c = state.conns.find((x) => x.id === s.connId);
+      connList.append(item(s.connId, c?.name ?? s.connName, s.count, c ? h("span", { class: `env-dot env-dot-${c.env}` }) : h("small", { class: "muted" }, "삭제됨")));
+    }
+    clearBtn.textContent = connId ? "이 연결 기록 지우기" : "기록 모두 지우기";
+  };
   const paint = async () => {
-    const items: HistoryEntry[] = await api.historyList(500, sel.value || null, q.value || null);
+    const items: HistoryEntry[] = await api.historyList(500, connId || null, src.value || null, q.value || null);
     clear(list);
+    info.textContent = `${items.length >= 500 ? "최근 500" : items.length.toLocaleString()}개 · 더블클릭하면 편집기에 넣습니다.`;
     if (!items.length) list.append(h("div", { class: "empty" }, "기록이 없습니다."));
     for (const e of items) {
       list.append(
@@ -282,7 +347,7 @@ export function historyDialog(onPick: (sql: string, connId: string) => void) {
             "div",
             { class: "hist-meta" },
             h("span", null, fmtTime(e.ts)),
-            h("span", { class: "hist-conn" }, e.connName),
+            connId ? null : h("span", { class: "hist-conn" }, e.connName),
             e.source === "mcp" ? h("span", { class: "ai-chip" }, "AI") : null,
             h("span", { class: `risk risk-${e.risk || "read"}` }, e.risk || "read"),
             h("span", null, e.ok ? `${e.rows}행 · ${fmtMs(e.ms)}` : "실패"),
@@ -300,21 +365,14 @@ export function historyDialog(onPick: (sql: string, connId: string) => void) {
     clearTimeout(t);
     t = window.setTimeout(paint, 200);
   });
-  sel.addEventListener("change", paint);
+  src.addEventListener("change", paint);
+  paintConns();
   paint();
   const m = modal(
     "쿼리 기록",
-    h("div", { class: "hist-wrap" }, h("div", { class: "row" }, q, sel), h("div", { class: "muted small" }, "더블클릭하면 편집기에 넣습니다."), list),
-    [
-      btn("기록 모두 지우기", "btn-ghost", async () => {
-        if (!(await confirmSimple("기록 지우기", "쿼리 기록을 모두 지웁니다.", "지우기", true))) return;
-        await api.historyClear();
-        paint();
-      }),
-      h("div", { class: "grow" }),
-      btn("닫기", "btn-primary", () => m.close()),
-    ],
-    { width: 820 },
+    h("div", { class: "hist-layout" }, connList, h("div", { class: "hist-wrap" }, h("div", { class: "row" }, q, src), info, list)),
+    [clearBtn, h("div", { class: "grow" }), btn("닫기", "btn-primary", () => m.close())],
+    { width: 980 },
   );
   setTimeout(() => q.focus(), 30);
 }

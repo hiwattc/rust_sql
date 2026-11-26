@@ -1,5 +1,5 @@
 # sqltree 샘플 DB (OrbStack/Docker). 모든 계정 비밀번호: Sample#2026
-#   docker compose -f samples/docker-compose.yml up -d     → 이후 samples/setup.sh 로 SQL Server·Oracle 데이터 적재
+#   samples/setup.sh   (= docker compose up -d --wait + 데이터 확인). SQL Server·Oracle 데이터도 자동 적재
 name: sqltree-samples
 services:
   mysql:
@@ -21,12 +21,41 @@ services:
     volumes: ["./init/postgresql.sql:/docker-entrypoint-initdb.d/01-shop.sql:ro"]
   mssql:
     image: mcr.microsoft.com/mssql/server:2022-latest
-    platform: linux/amd64
-    environment: { ACCEPT_EULA: "Y", MSSQL_SA_PASSWORD: "Sample#2026" }
+    platform: linux/amd64            # Apple Silicon: Rosetta 에뮬레이션 (OrbStack 기본 지원)
+    environment: { ACCEPT_EULA: "Y", MSSQL_SA_PASSWORD: "Sample#2026", MSSQL_MEMORY_LIMIT_MB: "2048" }
     ports: ["127.0.0.1:21433:1433"]
-    volumes: ["./init/mssql.sql:/init/mssql.sql:ro"]
+    volumes: ["mssql-data:/var/opt/mssql", "./init:/init:ro"]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q 'SELECT 1' -b -o /dev/null"]
+      interval: 5s
+      timeout: 10s
+      retries: 60
+      start_period: 20s
+  # SQL Server는 init 폴더 기능이 없어 한 번 실행되는 적재 컨테이너로 shop DB를 만든다 (이미 있으면 건너뜀).
+  mssql-init:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    platform: linux/amd64
+    depends_on: { mssql: { condition: service_healthy } }
+    environment: { SA_PASSWORD: "Sample#2026" }
+    volumes: ["./init:/init:ro"]
+    entrypoint: ["/bin/bash", "/init/mssql-init.sh"]
+    restart: "no"
   oracle:
     image: gvenzl/oracle-free:23-slim-faststart
+    container_name: sqltree-sample-oracle
     environment: { ORACLE_PASSWORD: "Sample#2026", APP_USER: app, APP_USER_PASSWORD: "Sample#2026" }
     ports: ["127.0.0.1:21521:1521"]
-    volumes: ["./init/oracle.sql:/init/oracle.sql:ro"]
+    volumes:
+      - oracle-db:/opt/oracle/oradata
+      - ./init:/init:ro
+      - ./init/oracle-init.sh:/container-entrypoint-initdb.d/01-shop.sh:ro   # 첫 기동 때 한 번 적재
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 5s
+      timeout: 10s
+      retries: 60
+      start_period: 30s
+
+volumes:
+  mssql-data:
+  oracle-db:

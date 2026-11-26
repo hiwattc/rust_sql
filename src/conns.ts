@@ -1,6 +1,7 @@
 // Opening connections (password prompt) and the per-connection completion schema.
 import { api, schemaMode, type ConnConfig, type MetaTable, type OpenInfo } from "./ipc";
 import { promptPassword } from "./dialogs";
+import { ensureVault, unlockVaultDialog } from "./vault";
 import { clearOpen, conn, emit, setOpen, state } from "./state";
 import { errText, toast } from "./util";
 import type { SchemaSpec } from "./editor";
@@ -20,10 +21,18 @@ export function ensureOpen(id: string): Promise<OpenInfo | null> {
     emit("connecting", id);
     try {
       let r = await api.connOpen(id, null, null);
+      // Saved password behind a locked vault: unlock instead of typing the DB password.
+      if (r.needPassword && c.savePassword) {
+        const v = await api.vaultStatus();
+        if (v.exists && !v.unlocked && v.count > 0 && (await unlockVaultDialog(`'${c.name}' 연결의 저장된 비밀번호를 쓰려면 마스터 비밀번호를 입력하세요.`))) {
+          r = await api.connOpen(id, null, null);
+        }
+      }
       if (r.needPassword) {
         const pw = await promptPassword(c);
         if (!pw) return null;
-        r = await api.connOpen(id, pw.password, pw.save);
+        const save = pw.save && (await ensureVault());
+        r = await api.connOpen(id, pw.password, save);
       }
       if (!r.open) return null;
       setOpen(r.open);

@@ -93,5 +93,5 @@ async fn main() {
         println!("  page2 rows={} hasMore={}", f["rows"].as_array().unwrap().len(), f["hasMore"]);
         db.close(&c.id).await;
     }
-    println!("history: {}", db.history.list(5, None, None).len());
+    println!("history: {}", db.history.list(5, None, None, None).len());
 }

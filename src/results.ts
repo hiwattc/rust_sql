@@ -23,6 +23,8 @@ export class ResultPanel {
   private panes: Pane[] = [];
   private active = -1; // -1 = messages
   private fetching = false;
+  /** Set by the 중지 button to end a fetch-all after the current chunk. */
+  private stopAll = false;
   private busyEl: HTMLElement;
   private timer: number | undefined;
 
@@ -36,7 +38,7 @@ export class ResultPanel {
     this.paint();
   }
 
-  busy(on: boolean, label = "실행 중") {
+  busy(on: boolean, label: string | (() => string) = "실행 중") {
     clearInterval(this.timer);
     if (!on) {
       this.busyEl.textContent = "";
@@ -45,7 +47,7 @@ export class ResultPanel {
     }
     const t0 = Date.now();
     this.busyEl.classList.add("on");
-    const tick = () => (this.busyEl.textContent = `${label}… ${fmtMs(Date.now() - t0)}`);
+    const tick = () => (this.busyEl.textContent = `${typeof label === "function" ? label() : label}… ${fmtMs(Date.now() - t0)}`);
     tick();
     this.timer = window.setInterval(tick, 100);
   }
@@ -69,8 +71,9 @@ export class ResultPanel {
     this.msgEl.scrollTop = this.msgEl.scrollHeight;
   }
 
-  /** Shows the results of a run (replacing the previous result sets). */
-  show(items: ExecItem[]) {
+  /** Shows the results of a run (replacing the previous result sets). `fetchable: false` for rows
+   *  that came from another connection (the AI agent's): no open cursor to page from here. */
+  show(items: ExecItem[], opts: { fetchable?: boolean } = {}) {
     this.panes = [];
     let lastRows: Pane | null = null;
     let anyError = false;
@@ -98,7 +101,7 @@ export class ResultPanel {
     });
     // Only the very last result set keeps an open cursor in the bridge.
     const lastItem = items[items.length - 1];
-    if (lastRows && lastItem?.ok) {
+    if (lastRows && lastItem?.ok && opts.fetchable !== false) {
       const lr = lastItem.results[lastItem.results.length - 1];
       if (lr?.type === "rows" && lr.hasMore && (lastRows as Pane).grid) (lastRows as Pane).fetchable = true;
     }
@@ -119,17 +122,24 @@ export class ResultPanel {
     return g;
   }
 
+  /** Next page (maxRows), or with `all` every remaining row in large chunks until done or stopped. */
   async fetchMore(pane: Pane, all = false) {
     const id = this.connId();
     if (!pane.fetchable || this.fetching || !id || !pane.grid) return;
     this.fetching = true;
-    this.busy(true, "가져오는 중");
+    this.stopAll = false;
+    const chunk = all ? Math.max(state.settings.maxRows, 50_000) : state.settings.maxRows;
+    const t0 = Date.now();
+    const grid = pane.grid;
+    this.busy(true, all ? () => `전체 조회 중 ${grid.rows.length.toLocaleString()}행` : "가져오는 중");
+    if (all) this.paintTools();
     try {
       do {
-        const r = await api.sqlFetch(id, state.settings.maxRows);
+        const r = await api.sqlFetch(id, chunk);
         pane.grid.append(r.rows, r.hasMore);
         if (!r.hasMore) pane.fetchable = false;
-      } while (all && pane.fetchable && pane.grid.rows.length < 1_000_000);
+      } while (all && pane.fetchable && !this.stopAll);
+      if (all) this.log("ok", `${pane.grid.rows.length.toLocaleString()}행${pane.fetchable ? "+ (중지됨)" : " 전체"} 조회 · ${fmtMs(Date.now() - t0)}`, pane.sql);
     } catch (e) {
       pane.fetchable = false;
       pane.grid.hasMore = false;
@@ -199,8 +209,9 @@ export class ResultPanel {
       this.toolEl,
       filter,
       h("span", { class: "res-info" }, `${g.rows.length.toLocaleString()}행${g.hasMore ? " (더 있음)" : ""} · ${fmtMs(p.elapsed ?? 0)}`),
-      p.fetchable ? h("button", { class: "tb-btn sm", onclick: () => this.fetchMore(p) }, "더 가져오기") : null,
-      p.fetchable ? h("button", { class: "tb-btn sm", onclick: () => this.fetchMore(p, true) }, "모두") : null,
+      p.fetchable && !this.fetching ? h("button", { class: "tb-btn sm", onclick: () => this.fetchMore(p) }, "더 가져오기") : null,
+      p.fetchable && !this.fetching ? h("button", { class: "tb-btn sm", title: "남은 행을 끝까지 가져옵니다 (중지 가능)", onclick: () => this.fetchMore(p, true) }, "전체 조회") : null,
+      p.fetchable && this.fetching ? h("button", { class: "tb-btn sm", onclick: () => (this.stopAll = true) }, "중지") : null,
       h("button", { class: "tb-btn sm", title: "CSV로 내보내기", onclick: () => this.exportCsv(p) }, icon("download"), "CSV"),
     );
   }

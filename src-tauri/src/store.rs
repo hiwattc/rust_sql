@@ -38,6 +38,28 @@ pub struct ConnConfig {
     pub init_sql: String,
     /// Whether AI agents (MCP) may use this connection.
     pub mcp_allowed: bool,
+    /// Starred in the connection tree (the ☆ filter shows only these, keeping their folders).
+    pub favorite: bool,
+}
+
+/// `" a / b//c "` → `"a/b/c"` (folder paths are `/`-separated).
+pub fn norm_folder(p: &str) -> String {
+    p.split('/').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
+}
+
+/// `path` is `folder` itself or inside it.
+fn under(path: &str, folder: &str) -> bool {
+    path == folder || path.strip_prefix(folder).is_some_and(|r| r.starts_with('/'))
+}
+
+/// Moves `path` from under `from` to under `to` (`to` empty = top level).
+fn rebase(path: &str, from: &str, to: &str) -> String {
+    let rest = &path[from.len()..];
+    norm_folder(&format!("{to}{rest}"))
+}
+
+fn parent_of(p: &str) -> &str {
+    p.rfind('/').map_or("", |i| &p[..i])
 }
 
 impl ConnConfig {
@@ -73,7 +95,7 @@ impl Default for Settings {
             theme: "midnight".into(),
             ui_font_size: 13,
             editor_font_size: 14,
-            max_rows: 500,
+            max_rows: 10_000,
             query_timeout_sec: 0,
             confirm_write: ConfirmWrite::Prod,
             confirm_ddl: true,
@@ -165,6 +187,101 @@ impl Store {
         self.write("connections.json", &all)
     }
 
+    /// Every folder: the saved (possibly empty) ones plus those connections use, with all
+    /// their parents, sorted.
+    pub fn folders(&self) -> Vec<String> {
+        let _g = self.lock.lock().unwrap();
+        self.folders_locked()
+    }
+
+    fn folders_locked(&self) -> Vec<String> {
+        let saved = self.read::<Vec<String>>("folders.json");
+        let conns = self.read::<Vec<ConnConfig>>("connections.json");
+        let mut set = std::collections::BTreeSet::new();
+        for f in saved.iter().map(|s| norm_folder(s)).chain(conns.iter().map(|c| norm_folder(&c.folder))) {
+            let mut p = f.as_str();
+            while !p.is_empty() {
+                set.insert(p.to_string());
+                p = parent_of(p);
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    pub fn create_folder(&self, path: &str) -> Result<String, AppError> {
+        let p = norm_folder(path);
+        if p.is_empty() {
+            return Err(AppError::new("폴더 이름을 입력하세요.", "empty folder"));
+        }
+        let _g = self.lock.lock().unwrap();
+        let mut all = self.folders_locked();
+        if !all.contains(&p) {
+            all.push(p.clone());
+        }
+        self.write("folders.json", &all)?;
+        Ok(p)
+    }
+
+    /// Renames or moves a folder (with its subfolders and connections). `to` may be in
+    /// another folder ("a/b" → "c/b"); moving into itself is refused.
+    pub fn rename_folder(&self, from: &str, to: &str) -> Result<String, AppError> {
+        let (from, to) = (norm_folder(from), norm_folder(to));
+        if from.is_empty() || to.is_empty() {
+            return Err(AppError::new("폴더 이름을 입력하세요.", "empty folder"));
+        }
+        if under(&to, &from) && to != from {
+            return Err(AppError::new("폴더를 자기 안으로 옮길 수 없습니다.", format!("{from} -> {to}")));
+        }
+        let _g = self.lock.lock().unwrap();
+        let folders: Vec<String> = self.folders_locked().into_iter().map(|f| if under(&f, &from) { rebase(&f, &from, &to) } else { f }).collect();
+        let mut conns = self.read::<Vec<ConnConfig>>("connections.json");
+        for c in conns.iter_mut() {
+            let f = norm_folder(&c.folder);
+            if under(&f, &from) {
+                c.folder = rebase(&f, &from, &to);
+            }
+        }
+        self.write("connections.json", &conns)?;
+        self.write("folders.json", &folders)?;
+        Ok(to)
+    }
+
+    /// Deletes a folder; its subfolders and connections move up to its parent.
+    pub fn delete_folder(&self, path: &str) -> Result<(), AppError> {
+        let p = norm_folder(path);
+        let parent = parent_of(&p).to_string();
+        let _g = self.lock.lock().unwrap();
+        let folders: Vec<String> = self.folders_locked().into_iter().filter(|f| *f != p).map(|f| if under(&f, &p) { rebase(&f, &p, &parent) } else { f }).collect();
+        let mut conns = self.read::<Vec<ConnConfig>>("connections.json");
+        for c in conns.iter_mut() {
+            let f = norm_folder(&c.folder);
+            if under(&f, &p) {
+                c.folder = rebase(&f, &p, &parent);
+            }
+        }
+        self.write("connections.json", &conns)?;
+        self.write("folders.json", &folders)
+    }
+
+    /// Puts connections into `folder` ("" = top level).
+    pub fn move_connections(&self, ids: &[String], folder: &str) -> Result<(), AppError> {
+        let f = norm_folder(folder);
+        let _g = self.lock.lock().unwrap();
+        let mut conns = self.read::<Vec<ConnConfig>>("connections.json");
+        for c in conns.iter_mut().filter(|c| ids.contains(&c.id)) {
+            c.folder = f.clone();
+        }
+        self.write("connections.json", &conns)
+    }
+
+    pub fn set_favorite(&self, id: &str, on: bool) -> Result<(), AppError> {
+        let _g = self.lock.lock().unwrap();
+        let mut conns = self.read::<Vec<ConnConfig>>("connections.json");
+        let c = conns.iter_mut().find(|c| c.id == id).ok_or_else(|| AppError::new("연결 정보를 찾을 수 없습니다.", id))?;
+        c.favorite = on;
+        self.write("connections.json", &conns)
+    }
+
     pub fn settings(&self) -> Settings {
         let _g = self.lock.lock().unwrap();
         self.read::<Settings>("settings.json")
@@ -204,9 +321,41 @@ mod tests {
     }
 
     #[test]
+    fn folders_tree_ops() {
+        let dir = std::env::temp_dir().join(format!("sqltree-folders-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::new(&dir);
+        let a = s.save_connection(ConnConfig { name: "a".into(), folder: "운영/주문".into(), ..Default::default() }).unwrap();
+        let b = s.save_connection(ConnConfig { name: "b".into(), folder: "운영".into(), ..Default::default() }).unwrap();
+        s.create_folder(" 개발 / 빈 폴더 ").unwrap();
+        assert_eq!(s.folders(), vec!["개발", "개발/빈 폴더", "운영", "운영/주문"]);
+
+        // Rename moves subfolders and connections; a folder cannot go into itself.
+        s.rename_folder("운영", "PRD").unwrap();
+        assert_eq!(s.connection(&a.id).unwrap().folder, "PRD/주문");
+        assert_eq!(s.connection(&b.id).unwrap().folder, "PRD");
+        assert!(s.rename_folder("PRD", "PRD/x").is_err());
+        // Move into another folder.
+        s.rename_folder("PRD/주문", "개발/주문").unwrap();
+        assert_eq!(s.connection(&a.id).unwrap().folder, "개발/주문");
+        assert_eq!(s.folders(), vec!["PRD", "개발", "개발/빈 폴더", "개발/주문"]);
+
+        // Delete: contents go up one level.
+        s.delete_folder("개발").unwrap();
+        assert_eq!(s.connection(&a.id).unwrap().folder, "주문");
+        assert_eq!(s.folders(), vec!["PRD", "빈 폴더", "주문"]);
+
+        s.move_connections(&[a.id.clone(), b.id.clone()], "").unwrap();
+        assert_eq!(s.connection(&a.id).unwrap().folder, "");
+        s.set_favorite(&b.id, true).unwrap();
+        assert!(s.connection(&b.id).unwrap().favorite);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn settings_tolerate_missing_fields() {
         let s: Settings = serde_json::from_str(r#"{"theme":"ocean"}"#).unwrap();
         assert_eq!(s.theme, "ocean");
-        assert_eq!(s.max_rows, 500);
+        assert_eq!(s.max_rows, 10_000);
     }
 }

@@ -3,19 +3,70 @@ import "@fontsource/jetbrains-mono/600.css";
 import "./styles/app.css";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./ipc";
-import { emit, on, reloadConns, reloadOpen, state } from "./state";
+import { emit, on, reloadConns, reloadOpen, saveSettings, state } from "./state";
 import { applyTheme, themeById } from "./themes";
 import { initTitlebar } from "./titlebar";
 import { initSidebar } from "./sidebar";
-import { activeTab, closeTab, initWorkspace, insertSql, newTab, openFile } from "./workspace";
+import { activeTab, allTabs, closeTab, initWorkspace, insertSql, newTab, openFile } from "./workspace";
 import { initMcpUi } from "./mcpui";
 import { historyDialog, settingsDialog } from "./panels";
-import { dragSplit, errText, h, isMac, put, toast } from "./util";
+import { bootUnlock } from "./vault";
+import { debounce, dragSplit, errText, h, isMac, put, toast } from "./util";
 
 function applyFonts() {
   const r = document.documentElement.style;
   r.setProperty("--ui-font-size", `${state.settings.uiFontSize}px`);
   r.setProperty("--editor-font-size", `${state.settings.editorFontSize}px`);
+  // CodeMirror caches line heights: re-measure after a font change.
+  for (const t of allTabs()) t.editor.view.requestMeasure();
+}
+
+const FONT_LIMITS = { editorFontSize: [10, 24], uiFontSize: [11, 18] } as const;
+const FONT_DEFAULTS = { editorFontSize: 14, uiFontSize: 13 } as const;
+const saveFonts = debounce(() => {
+  saveSettings({ editorFontSize: state.settings.editorFontSize, uiFontSize: state.settings.uiFontSize }).catch((e) => toast(errText(e), "error"));
+}, 500);
+
+function setFont(key: keyof typeof FONT_LIMITS, size: number) {
+  const [min, max] = FONT_LIMITS[key];
+  const v = Math.max(min, Math.min(max, size));
+  if (v === state.settings[key]) return;
+  state.settings = { ...state.settings, [key]: v };
+  applyFonts();
+  saveFonts();
+  toast(`${key === "editorFontSize" ? "편집기" : "화면"} 글자 크기 ${v}px`, "info", 900);
+}
+
+/**
+ * Ctrl (⌘ on macOS) + mouse wheel / trackpad pinch: over the SQL editor its font size,
+ * elsewhere the UI font size. Ctrl/⌘+0 over the same areas resets it.
+ */
+function initFontZoom() {
+  let acc = 0;
+  let pointerInEditor = false;
+  document.addEventListener("mousemove", (e) => (pointerInEditor = !!(e.target as HTMLElement).closest?.(".cm-editor")), { passive: true });
+  document.addEventListener(
+    "wheel",
+    (e) => {
+      if (!(e.ctrlKey || (isMac && e.metaKey))) return;
+      e.preventDefault();
+      // A mouse notch is ~100px; a pinch sends many small deltas: step every 50px.
+      acc += e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
+      if (Math.abs(acc) < 50) return;
+      const step = acc < 0 ? 1 : -1;
+      acc = 0;
+      const key = (e.target as HTMLElement).closest?.(".cm-editor") ? "editorFontSize" : "uiFontSize";
+      setFont(key, state.settings[key] + step);
+    },
+    { passive: false, capture: true },
+  );
+  document.addEventListener("keydown", (e) => {
+    if ((isMac ? e.metaKey : e.ctrlKey) && e.key === "0") {
+      e.preventDefault();
+      const key = pointerInEditor || (document.activeElement as HTMLElement | null)?.closest?.(".cm-editor") ? "editorFontSize" : "uiFontSize";
+      setFont(key, FONT_DEFAULTS[key]);
+    }
+  });
 }
 
 async function boot() {
@@ -50,6 +101,7 @@ async function boot() {
   initSidebar(side);
   initTitlebar(titlebar);
   initMcpUi();
+  initFontZoom();
 
   const paintStatus = () => {
     const t = activeTab();
@@ -107,6 +159,9 @@ async function boot() {
     const t = e.target as HTMLElement;
     if (!t.closest("input, textarea, .cm-content")) e.preventDefault();
   });
+
+  // Saved passwords are behind the master password: ask once now rather than on first connect.
+  bootUnlock().catch((e) => toast(errText(e), "error"));
 
   if (state.settings.mcpEnabled) {
     api

@@ -444,10 +444,15 @@ impl Handler {
         let key = agent_key(&cfg.id);
         if !db.is_open(&key) {
             // No saved password: try without one (some accounts have none) before giving up.
-            let saved = db.secrets.get_blocking_safe(&cfg.id);
+            let saved = db.secrets.get(&cfg.id);
             let pw = if saved.is_none() { Some(String::new()) } else { None };
             db.open(&key, cfg, pw, true).await.map_err(|e| {
-                if saved.is_none() && !cfg.user.is_empty() {
+                if saved.is_none() && !cfg.user.is_empty() && db.secrets.has_saved(&cfg.id) && !db.secrets.is_unlocked() {
+                    format!(
+                        "sqltree의 비밀번호 저장소가 잠겨 있어 '{}' 연결의 저장된 비밀번호를 쓸 수 없습니다. 사용자가 sqltree에서 마스터 비밀번호로 잠금을 해제해야 합니다. ({})",
+                        cfg.name, e.user_message
+                    )
+                } else if saved.is_none() && !cfg.user.is_empty() {
                     format!(
                         "'{}' 연결의 비밀번호가 저장되어 있지 않습니다. 사용자가 sqltree에서 이 연결을 한 번 열거나 비밀번호를 저장해야 합니다. ({})",
                         cfg.name, e.user_message
@@ -589,7 +594,7 @@ impl Handler {
                 let conn = s(args, "connection");
                 let id = if conn.is_empty() { None } else { Some(self.find(conn)?.id) };
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(30).min(200) as usize;
-                let list = db.history.list(limit, id.as_deref(), Some(s(args, "query")));
+                let list = db.history.list(limit, id.as_deref(), None, Some(s(args, "query")));
                 act.summary = format!("기록 {}개", list.len());
                 Ok(serde_json::to_string(&list).unwrap_or_default())
             }
@@ -643,11 +648,36 @@ impl Handler {
             }
             act.decision = "approved".into();
         }
-        let key = self.ensure(&cfg).await?;
-        let db = app.state::<Db>();
-        let max_rows = args.get("max_rows").and_then(Value::as_u64).map(|v| v as u32).unwrap_or(settings.mcp_max_rows).clamp(1, 1000);
-        let out = db.run(&key, &cfg, &statements, max_rows, settings.query_timeout_sec, true, "mcp", |_, _| {}).await.map_err(|e| e.user_message)?;
-        let Outcome::Done { items, .. } = out else { return Err("실행되지 않았습니다.".into()) };
+        // The window mirrors the run in the connection's AI tab (start → done), without waiting.
+        let run_id = self.hub.0.next.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = app.emit(
+            "mcp-run",
+            json!({ "phase": "start", "runId": run_id, "client": client, "connId": cfg.id, "connName": cfg.name, "sql": sql, "reason": s(args, "reason") }),
+        );
+        let ran = async {
+            let key = self.ensure(&cfg).await?;
+            let db = app.state::<Db>();
+            let max_rows = args.get("max_rows").and_then(Value::as_u64).map(|v| v as u32).unwrap_or(settings.mcp_max_rows).clamp(1, 1000);
+            let out = db.run(&key, &cfg, &statements, max_rows, settings.query_timeout_sec, true, "mcp", |_, _| {}).await.map_err(|e| e.user_message)?;
+            match out {
+                Outcome::Done { items, cancelled, .. } => Ok((items, cancelled)),
+                _ => Err("실행되지 않았습니다.".to_string()),
+            }
+        }
+        .await;
+        let _ = app.emit(
+            "mcp-run",
+            match &ran {
+                Ok((items, cancelled)) => json!({ "phase": "done", "runId": run_id, "connId": cfg.id, "items": items, "cancelled": cancelled }),
+                Err(e) => json!({ "phase": "done", "runId": run_id, "connId": cfg.id, "error": e }),
+            },
+        );
+        let (items, cancelled) = ran?;
+        if cancelled {
+            act.decision = "cancelled".into();
+            act.summary = format!("사용자가 중지함: {}", act.summary);
+            return Err("사용자가 sqltree에서 실행을 중지했습니다. 다시 실행하지 말고, 필요하면 조건을 좁힌 쿼리를 사용자에게 먼저 제안하세요.".into());
+        }
         let all_ok = items.iter().all(|i| i.ok);
         let list: Vec<Value> = items
             .iter()
@@ -722,6 +752,12 @@ pub fn mcp_tools() -> (Vec<ToolInfo>, String) {
         })
         .collect();
     (list, INSTRUCTIONS.to_string())
+}
+
+/// The 중지 button of an AI tab: cancels what the agent's own connection is running.
+#[tauri::command]
+pub async fn mcp_cancel(db: State<'_, Db>, conn_id: String) -> Result<bool, AppError> {
+    Ok(db.cancel(&agent_key(&conn_id)).await)
 }
 
 #[tauri::command]

@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api, type Statement } from "./ipc";
 import { approveAgent, modal, btn } from "./dialogs";
 import { conn, emit, state } from "./state";
-import { activeTab, newTab } from "./workspace";
+import { activeTab, aiRun, newTab, type AiRunEvent } from "./workspace";
 import { clear, errText, fmtTime, h, toast } from "./util";
 
 interface UiCall {
@@ -87,6 +87,7 @@ async function handle(call: UiCall) {
 
 export function initMcpUi() {
   listen<UiCall>("mcp-call", (e) => handle(e.payload));
+  listen<AiRunEvent>("mcp-run", (e) => aiRun(e.payload));
   listen<Activity>("mcp-activity", (e) => {
     activity.unshift(e.payload);
     if (activity.length > 300) activity.pop();
@@ -112,7 +113,7 @@ export function activityDialog() {
             h("span", null, fmtTime(a.ts)),
             h("code", null, a.tool),
             a.connection ? h("span", { class: "hist-conn" }, a.connection) : null,
-            a.decision !== "auto" ? h("span", { class: `dec dec-${a.decision}` }, { approved: "승인됨", rejected: "거부됨", blocked: "차단됨" }[a.decision] ?? a.decision) : null,
+            a.decision !== "auto" ? h("span", { class: `dec dec-${a.decision}` }, { approved: "승인됨", rejected: "거부됨", blocked: "차단됨", cancelled: "중지됨" }[a.decision] ?? a.decision) : null,
             h("div", { class: "grow" }),
             h("small", { class: "muted" }, a.client),
           ),

@@ -11,14 +11,15 @@ JDBC 기반 데스크톱 SQL 쿼리 툴 (Windows / macOS). DBeaver처럼 JDBC �
 | 영역 | 내용 |
 |---|---|
 | 창 | OS 타이틀바 없는 깔끔한 창. macOS는 신호등 버튼, Windows는 ─ ☐ ✕ 를 자체 그림. 빈 곳 드래그로 이동, 더블클릭 최대화 |
+| 글자 크기 | `Ctrl`(macOS는 `⌘`도) + 마우스 휠·트랙패드 핀치: 편집기 위에서는 편집기 글자, 그 밖은 화면 글자. `Ctrl/⌘+0` 기본값 |
 | 테마 | 10종 (Midnight, Daylight, Nocturne, Arctic, Solar Dark, Solar Light, Forest, Ocean, Sakura, Ember) — 상단 팔레트 버튼 |
-| 연결 | 종류별 기본 포트·URL 자동, Oracle 서비스명/SID, URL 직접 입력, 드라이버 속성, 초기 SQL, 폴더, 환경(LOCAL/DEV/QA/PRD), 읽기 전용, 자동 커밋, 비밀번호는 OS 자격 증명 저장소 |
+| 연결 | 종류별 기본 포트·URL 자동, Oracle 서비스명/SID, URL 직접 입력, 드라이버 속성, 초기 SQL, 여러 단계 폴더(새 폴더·이름 바꾸기·삭제, 드래그로 연결/폴더 이동), 즐겨찾기(☆ — 켜면 즐겨찾기만 폴더 구조 그대로), 환경(LOCAL/DEV/QA/PRD), 읽기 전용, 자동 커밋, 비밀번호는 마스터 비밀번호로 암호화해 저장 (설정 > 보안), DBeaver 연결 가져오기/내보내기 (상단 DBeaver 메뉴, 가져올 때 저장된 비밀번호 포함 · 내보낼 때 비밀번호 제외) |
 | 객체 탐색 | 스키마(MySQL은 DB) → 테이블/뷰 → 컬럼(PK·타입·주석), 검색, 상위 100행/SELECT 문/행 수/DDL 보기 |
-| 편집기 | 탭 여러 개(자동 저장·복원), DB별 문법 강조, 테이블·컬럼 자동완성, SQL 정리, .sql 열기/저장 |
+| 편집기 | 탭 여러 개(자동 저장·복원), 가로 탭 / 세로 탭(접기·펼치기, 경계 드래그로 너비 조절, 연결별 묶어 보기), DB별 문법 강조, 테이블·컬럼 자동완성, SQL 정리, .sql 열기/저장 |
 | 실행 | `Ctrl/⌘+Enter` 커서 위치 문장, `Ctrl/⌘+Shift+Enter`·`F5` 스크립트 전체(선택 영역 우선), 중지, PL/SQL 블록(`/`), `GO` |
 | 결과 | 가상 스크롤 그리드(대용량), 스크롤 시 다음 페이지 자동 로드, 정렬·결과 내 검색, 셀/범위 복사(TSV), INSERT 문·IN 목록 복사, 값 보기(JSON 정리), CSV 내보내기 |
 | 트랜잭션 | Auto-commit 전환, 커밋/롤백, 미확정 변경 표시 |
-| 기록 | 실행한 SQL 기록(편집기/AI 구분), 검색, 더블클릭으로 편집기에 넣기 |
+| 기록 | 실행한 SQL 기록(`history.jsonl`, 최근 5,000개), 연결별 보기(건수 표시, 연결 우클릭 > 쿼리 기록), 편집기/AI 구분 필터, 검색, 연결별·전체 지우기, 더블클릭으로 편집기에 넣기 |
 
 ### 위험 쿼리 사전 확인
 
@@ -39,7 +40,7 @@ JDBC 기반 데스크톱 SQL 쿼리 툴 (Windows / macOS). DBeaver처럼 JDBC �
 1. 설정 → **AI / MCP** → "MCP 서버 켜기" → 저장
 2. "명령 복사"로 받은 명령을 터미널에서 실행:
    ```
-   claude mcp add --transport http sqltree http://127.0.0.1:47321/mcp --header "Authorization: Bearer <토큰>"
+   claude mcp remove sqltree; claude mcp add --transport http sqltree http://127.0.0.1:47321/mcp --header "Authorization: Bearer <토큰>"
    ```
 3. Claude Code에서 "sqltree의 운영 주문 DB에서 지난주 취소 주문 수 알려줘" 처럼 요청
 
@@ -108,7 +109,7 @@ jlink --add-modules java.base,java.sql,java.naming,java.net.http,java.management
 
 ### 참고
 
-- 디버그 빌드는 빌드마다 서명이 바뀌어 macOS가 키체인 접근을 다시 물을 수 있습니다(릴리스 빌드는 한 번).
+- 저장한 DB 비밀번호는 설정 폴더의 `vault.json`에 마스터 비밀번호로 암호화(PBKDF2-SHA256 60만 회 + AES-256-GCM)돼 있습니다. 앱을 시작할 때 한 번 잠금을 해제하며, 마스터 비밀번호를 잊으면 설정 > 보안에서 초기화하고 다시 입력해야 합니다.
 - MCP 테스트 후 생긴 Docker 테스트 이미지는 `docker image rm mariadb:11 gvenzl/oracle-free:23-slim-faststart mcr.microsoft.com/mssql/server:2022-latest`로 지울 수 있습니다.
 
 ## 샘플 DB (OrbStack / Docker)
@@ -116,9 +117,14 @@ jlink --add-modules java.base,java.sql,java.naming,java.net.http,java.management
 `samples/`에 5종 DB와 같은 쇼핑몰 스키마(customers · products · orders · order_items · v_order_summary, 한글 데이터)가 있습니다.
 
 ```bash
-docker compose -f samples/docker-compose.yml up -d
-samples/setup.sh          # SQL Server·Oracle 데이터 적재 (MySQL/MariaDB/PostgreSQL은 자동)
+samples/setup.sh          # 5종 시작 → 모두 healthy 될 때까지 대기 → 데이터 확인(행 수 출력)
+samples/setup.sh reset    # 전부 지우고 처음부터 (볼륨 포함)
 ```
+
+SQL Server(`mssql-init` 1회 실행 컨테이너)와 Oracle(첫 기동 init 스크립트)도 데이터가 자동으로 들어가며,
+둘은 이름 있는 볼륨에 저장돼 재시작해도 유지됩니다. SQL Server는 Apple Silicon에서 Rosetta(amd64)로 돌고
+메모리는 2GB로 제한했습니다. **디스크 여유가 부족하면 두 DB가 깨집니다**(Oracle은 약 3GB 필요) —
+`docker system df`로 확인하고 `docker builder prune` 등으로 공간을 확보하세요.
 
 | DB | 포트 | DB / 서비스 | 계정 |
 |---|---|---|---|
@@ -128,4 +134,5 @@ samples/setup.sh          # SQL Server·Oracle 데이터 적재 (MySQL/MariaDB/P
 | SQL Server 2022 | 21433 | shop | sa |
 | Oracle 23ai Free | 21521 | FREEPDB1 (서비스) | app |
 
-비밀번호는 모두 `Sample#2026`. 정리: `docker compose -f samples/docker-compose.yml down -v`
+비밀번호는 모두 `Sample#2026`. 앱에는 "샘플 (OrbStack)" 폴더로 연결이 등록돼 있습니다(Oracle은 PRD·수동 커밋으로 확인창 테스트용).
+정리: `docker compose -f samples/docker-compose.yml down -v`

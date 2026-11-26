@@ -23,6 +23,8 @@ export function emit(evt: string, data?: unknown) {
 export const state = {
   settings: null as unknown as Settings,
   conns: [] as ConnConfig[],
+  /** Every folder path ("a", "a/b", …), empty ones included. */
+  folders: [] as string[],
   open: new Map<string, OpenInfo>(),
   os: "macos",
   configDir: "",
@@ -33,7 +35,7 @@ export function conn(id: string | null | undefined): ConnConfig | undefined {
 }
 
 export async function reloadConns() {
-  state.conns = await api.connList();
+  [state.conns, state.folders] = await Promise.all([api.connList(), api.folderList()]);
   emit("conns");
 }
 
@@ -79,5 +81,6 @@ export function newConn(): ConnConfig {
     savePassword: true,
     initSql: "",
     mcpAllowed: true,
+    favorite: false,
   };
 }

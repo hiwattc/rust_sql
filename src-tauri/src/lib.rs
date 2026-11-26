@@ -10,6 +10,7 @@
 mod commands;
 pub mod bridge;
 pub mod db;
+pub mod dbeaver;
 pub mod drivers;
 pub mod error;
 pub mod guard;
@@ -45,6 +46,7 @@ pub fn run() {
     tracing::info!("sqltree starting");
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let dir = app.path().app_config_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -68,7 +70,9 @@ pub fn run() {
             }
             driver_dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../drivers"));
             let history = history::History::new(dir.join("history.jsonl"));
-            app.manage(db::Db::new(bridge, history, driver_dirs));
+            let db = db::Db::new(bridge, history, driver_dirs);
+            db.secrets.set_vault_path(dir.join("vault.json"));
+            app.manage(db);
             app.manage(store);
             let hub = mcp::McpHub::default();
             hub.set_app(app.handle().clone());
@@ -90,6 +94,22 @@ pub fn run() {
             commands::driver_check,
             commands::bridge_status,
             commands::bridge_restart,
+            commands::vault_status,
+            commands::vault_create,
+            commands::vault_unlock,
+            commands::vault_lock,
+            commands::vault_change,
+            commands::vault_reset,
+            commands::dbeaver_default_dir,
+            commands::dbeaver_preview,
+            commands::dbeaver_import,
+            commands::dbeaver_export,
+            commands::folder_list,
+            commands::folder_create,
+            commands::folder_rename,
+            commands::folder_delete,
+            commands::conn_move,
+            commands::conn_favorite,
             commands::conn_list,
             commands::conn_save,
             commands::conn_delete,
@@ -108,6 +128,7 @@ pub fn run() {
             commands::meta_ddl,
             commands::history_list,
             commands::history_clear,
+            commands::history_stats,
             commands::file_write,
             commands::file_read,
             mcp::mcp_apply,
@@ -115,6 +136,7 @@ pub fn run() {
             mcp::mcp_token,
             mcp::mcp_tools,
             mcp::mcp_reply,
+            mcp::mcp_cancel,
         ])
         .run(tauri::generate_context!())
         .expect("error while running sqltree");

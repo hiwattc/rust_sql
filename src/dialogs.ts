@@ -5,6 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, ENV_LABEL, KIND_LABEL, KIND_PORT, RISK_LABEL, type ConnConfig, type Env, type Kind, type Risk, type Statement } from "./ipc";
 import { newConn, reloadConns, state } from "./state";
 import { copyText, errText, h, toast } from "./util";
+import { ensureVault } from "./vault";
 
 export interface Modal {
   el: HTMLElement;
@@ -182,7 +183,7 @@ export function promptPassword(c: ConnConfig): Promise<{ password: string; save:
       { class: "form" },
       h("div", { class: "muted" }, `${c.user}@${c.host || c.url} (${KIND_LABEL[c.kind]})`),
       h("label", { class: "field" }, h("span", null, "비밀번호"), pw),
-      h("label", { class: "check" }, save, " 비밀번호 저장 (OS 자격 증명 저장소)"),
+      h("label", { class: "check" }, save, " 비밀번호 저장 (마스터 비밀번호로 암호화)"),
     );
     const m = modal(`${c.name} 연결`, body, [btn("취소", "btn-ghost", () => done(false)), ok], { width: 400, onCancel: () => done(false) });
     pw.addEventListener("keydown", (e) => e.key === "Enter" && done(true));
@@ -265,9 +266,9 @@ const KINDS: Kind[] = ["mysql", "mariadb", "postgresql", "mssql", "oracle", "tib
 const ENVS: Env[] = ["local", "dev", "qa", "prd"];
 
 /** Connection editor. Resolves the saved connection (or null). */
-export function connectionDialog(existing?: ConnConfig, copyOf = false): Promise<ConnConfig | null> {
+export function connectionDialog(existing?: ConnConfig, copyOf = false, preset: Partial<ConnConfig> = {}): Promise<ConnConfig | null> {
   return new Promise((resolve) => {
-    const c: ConnConfig = existing ? { ...structuredClone(existing), ...(copyOf ? { id: "", name: existing.name + " 복사본" } : {}) } : newConn();
+    const c: ConnConfig = existing ? { ...structuredClone(existing), ...(copyOf ? { id: "", name: existing.name + " 복사본" } : {}) } : { ...newConn(), ...preset };
     const field = (label: string, el: HTMLElement, hint?: string) => h("label", { class: "field" }, h("span", null, label), el, hint ? h("small", { class: "muted" }, hint) : null);
     const inp = (v: string | number, attrs: Record<string, unknown> = {}) => h("input", { class: "input", value: String(v), spellcheck: false, autocomplete: "off", ...attrs });
     const name = inp(c.name, { placeholder: "예: 운영 주문 DB" });
@@ -277,7 +278,8 @@ export function connectionDialog(existing?: ConnConfig, copyOf = false): Promise
     const user = inp(c.user);
     const password = inp("", { type: "password", placeholder: existing?.savePassword && !copyOf ? "(저장됨 — 바꿀 때만 입력)" : "" });
     const url = inp(c.url, { placeholder: "jdbc:… (입력하면 호스트/포트/DB 대신 사용)" });
-    const folder = inp(c.folder, { placeholder: "예: 운영/주문 (선택)" });
+    const folder = inp(c.folder, { placeholder: "예: 운영/주문 (선택, / 로 하위 폴더)", list: "conn-folders" });
+    const folderList = h("datalist", { id: "conn-folders" }, ...state.folders.map((f) => h("option", { value: f })));
     const props = h("textarea", { class: "input mono", rows: 3, spellcheck: false, placeholder: "key=value (줄마다 하나)\n예: sslmode=require" });
     props.value = Object.entries(c.props)
       .map(([k, v]) => `${k}=${v}`)
@@ -375,6 +377,7 @@ export function connectionDialog(existing?: ConnConfig, copyOf = false): Promise
     const save = btn("저장", "btn-primary", async () => {
       const cfg = collect();
       if (!cfg.name) cfg.name = `${KIND_LABEL[cfg.kind]} ${cfg.host}${cfg.database ? "/" + cfg.database : ""}`;
+      if (cfg.savePassword && password.value && !(await ensureVault())) return;
       try {
         const saved = await api.connSave(cfg, password.value ? password.value : null);
         await reloadConns();
@@ -395,7 +398,7 @@ export function connectionDialog(existing?: ConnConfig, copyOf = false): Promise
       h(
         "div",
         { class: "checks" },
-        h("label", { class: "check" }, savePw, " 비밀번호 저장"),
+        h("label", { class: "check", title: "마스터 비밀번호로 암호화해 보관합니다 (설정 > 보안)" }, savePw, " 비밀번호 저장"),
         h("label", { class: "check" }, autoCommit, " 자동 커밋"),
         h("label", { class: "check" }, readOnly, " 읽기 전용"),
         h("label", { class: "check" }, mcp, " AI(MCP) 사용 허용"),
@@ -405,6 +408,7 @@ export function connectionDialog(existing?: ConnConfig, copyOf = false): Promise
         { class: "adv", open: !!(c.url || c.initSql || Object.keys(c.props).length || c.folder) },
         h("summary", null, "고급"),
         field("폴더", folder),
+        folderList,
         field("JDBC URL 직접 입력", url),
         field("드라이버 속성", props),
         field("초기 SQL", initSql),

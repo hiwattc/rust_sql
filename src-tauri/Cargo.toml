@@ -1,6 +1,6 @@
 [package]
 name = "sqltree"
-version = "0.1.0"
+version = "0.2.0"
 description = "JDBC-based SQL query tool with a danger guard and an MCP server for Claude Code"
 edition = "2024"
 
@@ -31,6 +31,9 @@ bytes = "1"
 tokio-util = "0.7"
 tower-service = "0.3"
 schemars = "1.2.3"
+tauri-plugin-clipboard-manager = "2"
+aes = "0.8"
+cbc = { version = "0.1", features = ["block-padding"] }
 
 [profile.release]
 codegen-units = 1
@@ -38,3 +41,7 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+# PBKDF2 for the master password is ~100x slower unoptimized; keep debug builds usable.
+[profile.dev.package.ring]
+opt-level = 3

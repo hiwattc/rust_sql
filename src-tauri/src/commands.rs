@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::db::{Db, OpenInfo, Outcome};
 use crate::drivers::{self, DriverDef};
@@ -142,6 +142,156 @@ pub async fn bridge_restart(db: State<'_, Db>, app: AppHandle) -> Result<(), App
     Ok(())
 }
 
+// ---- password vault (master password) ----
+
+#[tauri::command]
+pub fn vault_status(db: State<'_, Db>) -> crate::secrets::VaultStatus {
+    db.secrets.status()
+}
+
+/// Runs PBKDF2 (hundreds of ms) off the async workers.
+async fn vault_blocking<T: Send + 'static>(app: AppHandle, f: impl FnOnce(&crate::secrets::Secrets) -> Result<T, AppError> + Send + 'static) -> Result<T, AppError> {
+    tauri::async_runtime::spawn_blocking(move || f(&app.state::<Db>().secrets))
+        .await
+        .map_err(|e| AppError::new("비밀번호 저장소 작업이 중단되었습니다.", e))?
+}
+
+/// Sets the master password. `import`: also copy passwords saved in the OS credential store by
+/// older versions (macOS may ask once per connection). Returns how many were imported.
+#[tauri::command]
+pub async fn vault_create(app: AppHandle, store: State<'_, Store>, master: String, import: bool) -> Result<usize, AppError> {
+    let ids: Vec<String> = if import { store.connections().into_iter().filter(|c| c.save_password).map(|c| c.id).collect() } else { vec![] };
+    vault_blocking(app, move |s| {
+        s.create(&master)?;
+        s.import_keychain(&ids)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn vault_unlock(app: AppHandle, master: String) -> Result<(), AppError> {
+    vault_blocking(app, move |s| s.unlock(&master)).await
+}
+
+#[tauri::command]
+pub fn vault_lock(db: State<'_, Db>) {
+    db.secrets.lock();
+}
+
+#[tauri::command]
+pub async fn vault_change(app: AppHandle, old: String, new: String) -> Result<(), AppError> {
+    vault_blocking(app, move |s| s.change_master(&old, &new)).await
+}
+
+/// Forgotten master password: deletes the vault; saved passwords must be entered again.
+#[tauri::command]
+pub fn vault_reset(db: State<'_, Db>) -> Result<(), AppError> {
+    db.secrets.reset()
+}
+
+// ---- DBeaver import / export ----
+
+/// The default workspace's `.dbeaver` folder, when DBeaver is installed.
+#[tauri::command]
+pub fn dbeaver_default_dir() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/DBeaverData"));
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA").map(|h| PathBuf::from(h).join("DBeaverData"));
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let base = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/DBeaverData"));
+    let d = base?.join("workspace6").join("General").join(".dbeaver");
+    d.is_dir().then(|| d.display().to_string())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbeaverPreview {
+    items: Vec<crate::dbeaver::PreviewItem>,
+    /// Connections of DB kinds sqltree does not support.
+    skipped: usize,
+}
+
+#[tauri::command]
+pub fn dbeaver_preview(store: State<'_, Store>, path: String) -> Result<DbeaverPreview, AppError> {
+    let (found, skipped) = crate::dbeaver::read(std::path::Path::new(&path))?;
+    Ok(DbeaverPreview { items: crate::dbeaver::preview(&found, &store.connections()), skipped })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbeaverImported {
+    imported: usize,
+    passwords: usize,
+}
+
+/// Adds the chosen connections. `with_passwords`: saved DBeaver passwords go into the vault
+/// (must be unlocked); otherwise they are dropped and the connection asks when opened.
+#[tauri::command]
+pub fn dbeaver_import(store: State<'_, Store>, db: State<'_, Db>, path: String, ids: Vec<String>, with_passwords: bool) -> Result<DbeaverImported, AppError> {
+    if with_passwords && !db.secrets.is_unlocked() {
+        return Err(AppError::new("비밀번호를 가져오려면 먼저 마스터 비밀번호로 잠금을 해제하세요.", "vault locked"));
+    }
+    let (found, _) = crate::dbeaver::read(std::path::Path::new(&path))?;
+    let mut r = DbeaverImported { imported: 0, passwords: 0 };
+    for f in found.into_iter().filter(|f| ids.contains(&f.source_id)) {
+        let mut c = f.config;
+        let pw = if with_passwords { f.password } else { None };
+        c.save_password = pw.is_some();
+        let saved = store.save_connection(c)?;
+        if let Some(p) = pw {
+            db.secrets.save(&saved.id, &p)?;
+            r.passwords += 1;
+        }
+        r.imported += 1;
+    }
+    tracing::info!(imported = r.imported, passwords = r.passwords, "dbeaver import");
+    Ok(r)
+}
+
+/// Writes a DBeaver `data-sources*.json` (user names, no passwords) to `path`.
+#[tauri::command]
+pub fn dbeaver_export(store: State<'_, Store>, path: String, ids: Vec<String>) -> Result<usize, AppError> {
+    let conns: Vec<ConnConfig> = store.connections().into_iter().filter(|c| ids.contains(&c.id)).collect();
+    if conns.is_empty() {
+        return Err(AppError::new("내보낼 연결을 고르세요.", "nothing selected"));
+    }
+    crate::dbeaver::write_export(std::path::Path::new(&path), &conns)?;
+    Ok(conns.len())
+}
+
+// ---- connection tree: folders and favorites ----
+
+#[tauri::command]
+pub fn folder_list(store: State<'_, Store>) -> Vec<String> {
+    store.folders()
+}
+
+#[tauri::command]
+pub fn folder_create(store: State<'_, Store>, path: String) -> Result<String, AppError> {
+    store.create_folder(&path)
+}
+
+#[tauri::command]
+pub fn folder_rename(store: State<'_, Store>, from: String, to: String) -> Result<String, AppError> {
+    store.rename_folder(&from, &to)
+}
+
+#[tauri::command]
+pub fn folder_delete(store: State<'_, Store>, path: String) -> Result<(), AppError> {
+    store.delete_folder(&path)
+}
+
+#[tauri::command]
+pub fn conn_move(store: State<'_, Store>, ids: Vec<String>, folder: String) -> Result<(), AppError> {
+    store.move_connections(&ids, &folder)
+}
+
+#[tauri::command]
+pub fn conn_favorite(store: State<'_, Store>, id: String, favorite: bool) -> Result<(), AppError> {
+    store.set_favorite(&id, favorite)
+}
+
 // ---- connections ----
 
 #[tauri::command]
@@ -151,6 +301,9 @@ pub fn conn_list(store: State<'_, Store>) -> Vec<ConnConfig> {
 
 #[tauri::command]
 pub fn conn_save(store: State<'_, Store>, db: State<'_, Db>, config: ConnConfig, password: Option<String>) -> Result<ConnConfig, AppError> {
+    if config.save_password && password.is_some() && !db.secrets.is_unlocked() {
+        return Err(AppError::new("비밀번호를 저장하려면 먼저 마스터 비밀번호로 잠금을 해제하세요.", "vault locked"));
+    }
     let c = store.save_connection(config)?;
     match (c.save_password, password) {
         (true, Some(p)) => db.secrets.save(&c.id, &p)?,
@@ -176,7 +329,7 @@ pub fn conn_reorder(store: State<'_, Store>, ids: Vec<String>) -> Result<(), App
 #[tauri::command]
 pub async fn conn_test(db: State<'_, Db>, config: ConnConfig, password: Option<String>) -> Result<Value, AppError> {
     let key = format!("test:{}", crate::store::new_id());
-    let pw = password.or_else(|| (!config.id.is_empty()).then(|| db.secrets.get_blocking_safe(&config.id)).flatten());
+    let pw = password.or_else(|| (!config.id.is_empty()).then(|| db.secrets.get(&config.id)).flatten());
     let r = db.open(&key, &config, Some(pw.unwrap_or_default()), true).await;
     db.close(&key).await;
     r.map(|o| o.info)
@@ -192,8 +345,11 @@ pub struct OpenResult {
 #[tauri::command]
 pub async fn conn_open(store: State<'_, Store>, db: State<'_, Db>, id: String, password: Option<String>, save_password: Option<bool>) -> Result<OpenResult, AppError> {
     let cfg = store.connection(&id).ok_or_else(|| AppError::new("연결 정보를 찾을 수 없습니다.", &id))?;
-    if password.is_none() && !cfg.user.is_empty() && db.secrets.get_blocking_safe(&id).is_none() {
+    if password.is_none() && !cfg.user.is_empty() && db.secrets.get(&id).is_none() {
         return Ok(OpenResult { need_password: true, open: None });
+    }
+    if save_password == Some(true) && password.is_some() && !db.secrets.is_unlocked() {
+        return Err(AppError::new("비밀번호를 저장하려면 먼저 마스터 비밀번호로 잠금을 해제하세요.", "vault locked"));
     }
     let o = db.open(&id, &cfg, password.clone(), cfg.auto_commit || cfg.read_only).await?;
     if save_password == Some(true)
@@ -303,13 +459,19 @@ pub async fn meta_ddl(store: State<'_, Store>, db: State<'_, Db>, id: String, ca
 // ---- history & files ----
 
 #[tauri::command]
-pub fn history_list(db: State<'_, Db>, limit: Option<usize>, conn_id: Option<String>, query: Option<String>) -> Vec<Entry> {
-    db.history.list(limit.unwrap_or(300).min(5000), conn_id.as_deref(), query.as_deref())
+pub fn history_list(db: State<'_, Db>, limit: Option<usize>, conn_id: Option<String>, source: Option<String>, query: Option<String>) -> Vec<Entry> {
+    db.history.list(limit.unwrap_or(300).min(5000), conn_id.as_deref(), source.as_deref(), query.as_deref())
 }
 
 #[tauri::command]
-pub fn history_clear(db: State<'_, Db>) {
-    db.history.clear();
+pub fn history_stats(db: State<'_, Db>) -> Vec<crate::history::ConnStat> {
+    db.history.stats()
+}
+
+/// `conn_id`: only that connection's entries; None: everything.
+#[tauri::command]
+pub fn history_clear(db: State<'_, Db>, conn_id: Option<String>) {
+    db.history.clear(conn_id.as_deref());
 }
 
 #[tauri::command]

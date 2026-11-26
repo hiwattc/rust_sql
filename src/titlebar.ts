@@ -7,7 +7,8 @@ import { activityDialog, unseenCount } from "./mcpui";
 import { driversDialog, historyDialog, settingsDialog, themePicker } from "./panels";
 import { on, state } from "./state";
 import { themeById } from "./themes";
-import { h, icon, isMac, modKey, put } from "./util";
+import { h, icon, isMac, modKey, put, showMenu } from "./util";
+import { exportDbeaver, importDbeaver } from "./dbeaver";
 import { insertSql, newTab, openFile } from "./workspace";
 
 export function initTitlebar(root: HTMLElement) {
@@ -27,7 +28,7 @@ export function initTitlebar(root: HTMLElement) {
         h("button", { class: "wc", title: "최대화", onclick: () => win.toggleMaximize() }, h("span", { class: "wc-max" })),
         h("button", { class: "wc wc-close", title: "닫기", onclick: () => win.close() }, h("span", { class: "wc-x" })),
       );
-  const menuBtn = (label: string, title: string, fn: () => void, ic?: HTMLElement) => h("button", { class: "tbar-btn", title, onclick: fn }, ic ?? null, label);
+  const menuBtn = (label: string, title: string, fn: (e?: MouseEvent) => void, ic?: HTMLElement) => h("button", { class: "tbar-btn", title, onclick: fn }, ic ?? null, label);
   const ai = h("button", { class: "ai-pill", title: "AI 활동 (MCP)", onclick: () => activityDialog() });
   const paintAi = async () => {
     const st = await api.mcpStatus().catch(() => ({ running: false, port: 0, url: "" }));
@@ -75,6 +76,13 @@ export function initTitlebar(root: HTMLElement) {
       menuBtn("열기", `SQL 파일 열기 (${modKey}+O)`, () => openFile()),
       menuBtn("기록", `쿼리 기록 (${modKey}+Shift+H)`, () => historyDialog((sql, id) => insertSql(sql, id || null)), icon("history")),
       menuBtn("드라이버", "JDBC 드라이버 관리", () => driversDialog(), icon("plug")),
+      menuBtn("DBeaver", "DBeaver 연결 설정 가져오기 / 내보내기", (e?: MouseEvent) => {
+        const r = (e?.currentTarget as HTMLElement | undefined)?.getBoundingClientRect();
+        showMenu(r ? r.left : 200, r ? r.bottom + 2 : 40, [
+          { label: "DBeaver에서 연결 가져오기…", action: () => importDbeaver() },
+          { label: "DBeaver로 연결 내보내기…", action: () => exportDbeaver() },
+        ]);
+      }),
     ),
     drag,
     ai,

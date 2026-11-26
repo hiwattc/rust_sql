@@ -88,6 +88,8 @@ export interface EditorHandle {
   replaceRange(from: number, to: number, text: string): void;
   insert(text: string): void;
   focus(): void;
+  /** Locks the text (an AI run is using this tab). */
+  setReadOnly(on: boolean): void;
 }
 
 export interface EditorKeys {
@@ -99,6 +101,7 @@ export interface EditorKeys {
 
 export function createEditor(parent: HTMLElement, doc: string, kind: Kind | undefined, keys: EditorKeys, onChange: (text: string) => void): EditorHandle {
   const lang = new Compartment();
+  const ro = new Compartment();
   let kindNow = kind;
   let schema: SchemaSpec = {};
   let defSchema: string | undefined;
@@ -129,6 +132,7 @@ export function createEditor(parent: HTMLElement, doc: string, kind: Kind | unde
         keymap.of([indentWithTab]),
         indentUnit.of("  "),
         lang.of(langExt()),
+        ro.of([]),
         syntaxHighlighting(highlight),
         theme,
         flashField,
@@ -172,5 +176,8 @@ export function createEditor(parent: HTMLElement, doc: string, kind: Kind | unde
       view.focus();
     },
     focus: () => view.focus(),
+    setReadOnly(on) {
+      view.dispatch({ effects: ro.reconfigure(on ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : []) });
+    },
   };
 }

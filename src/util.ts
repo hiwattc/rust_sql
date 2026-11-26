@@ -1,3 +1,4 @@
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 // Small DOM helpers shared by every view.
 
 type Attrs = Record<string, unknown> & { class?: string; style?: string };
@@ -130,19 +131,25 @@ export function debounce<T extends unknown[]>(fn: (...a: T) => void, ms: number)
   };
 }
 
-export async function copyText(text: string) {
+/** Copies through the native clipboard (Tauri plugin): unlike navigator.clipboard it works after an
+ *  `await` (no user-activation requirement in WKWebView/WebView2). Falls back to execCommand. */
+export async function copyText(text: string, what = "") {
+  const done = what ? `${what}을(를) 복사했습니다.` : "클립보드에 복사했습니다.";
   try {
-    await navigator.clipboard.writeText(text);
-    toast("클립보드에 복사했습니다.", "ok", 1500);
-  } catch {
-    const ta = h("textarea", { style: "position:fixed;left:-9999px" });
-    ta.value = text;
-    document.body.append(ta);
-    ta.select();
-    document.execCommand("copy");
-    ta.remove();
-    toast("클립보드에 복사했습니다.", "ok", 1500);
+    await writeText(text);
+    toast(done, "ok", 1500);
+    return;
+  } catch (e) {
+    console.warn("native clipboard failed", e);
   }
+  const ta = h("textarea", { style: "position:fixed;left:-9999px" });
+  ta.value = text;
+  document.body.append(ta);
+  ta.select();
+  const ok = document.execCommand("copy");
+  ta.remove();
+  if (ok) toast(done, "ok", 1500);
+  else toast("복사하지 못했습니다. 텍스트를 직접 선택해 복사하세요.", "error");
 }
 
 export function fmtMs(ms: number) {
@@ -202,6 +209,14 @@ export const icons = {
   chev: `<svg viewBox="0 0 16 16" width="10" height="10"><path d="M6 3.5l4.5 4.5L6 12.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
   save: `<svg viewBox="0 0 16 16" width="15" height="15"><path d="M3 2.5h8l2.5 2.5v8.5H3z M5.5 2.5v3h5v-3M5 13.5V9.5h6v4" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>`,
   open: `<svg viewBox="0 0 16 16" width="15" height="15"><path d="M1.5 4.5a1 1 0 0 1 1-1h3.3l1.5 1.5h5.2a1 1 0 0 1 1 1V7M2 13l2-5.5h10.5L12.5 13z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>`,
+  star: `<svg viewBox="0 0 16 16" width="13" height="13"><path d="M8 1.8l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>`,
+  starFill: `<svg viewBox="0 0 16 16" width="13" height="13"><path d="M8 1.8l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6z" fill="currentColor" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>`,
+  folderPlus: `<svg viewBox="0 0 16 16" width="14" height="14"><path d="M1.5 4.5a1 1 0 0 1 1-1h3.3l1.5 1.5h6.2a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 7.3v4M6 9.3h4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`,
+  vtabs: `<svg viewBox="0 0 16 16" width="14" height="14"><rect x="1.8" y="2.5" width="12.4" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M6 2.5v11M3.3 5h1.4M3.3 7.3h1.4M3.3 9.6h1.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`,
+  htabs: `<svg viewBox="0 0 16 16" width="14" height="14"><rect x="1.8" y="2.5" width="12.4" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M1.8 6h12.4M5.5 2.5V6M9.2 2.5V6" stroke="currentColor" stroke-width="1.3"/></svg>`,
+  group: `<svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 4.5h12M2 4.5v8h12v-8M4.5 2h7" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M4.5 7.5h7M4.5 10h5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`,
+  collapse: `<svg viewBox="0 0 16 16" width="13" height="13"><path d="M8.5 3.5L4 8l4.5 4.5M13 3.5L8.5 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  expand: `<svg viewBox="0 0 16 16" width="13" height="13"><path d="M7.5 3.5L12 8l-4.5 4.5M3 3.5L7.5 8 3 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   download: `<svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 2v8.5M4.5 7.5L8 11l3.5-3.5M2.5 13.5h11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
 };
 

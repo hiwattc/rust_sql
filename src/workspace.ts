@@ -2,7 +2,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { format as formatSql } from "sql-formatter";
-import { api, KIND_LABEL, type Kind, type Outcome, type Statement } from "./ipc";
+import { api, KIND_LABEL, type ExecItem, type Kind, type Outcome, type Statement } from "./ipc";
 import { createEditor, type EditorHandle } from "./editor";
 import { ResultPanel } from "./results";
 import { completionFor, ensureOpen } from "./conns";
@@ -22,6 +22,10 @@ export interface Tab {
   results: ResultPanel;
   running: boolean;
   split: number; // editor height ratio
+  /** Set on tabs that mirror AI (MCP) runs. */
+  ai?: { client: string; runId: number; running: boolean; sql: string };
+  /** A result arrived while the tab was in the background. */
+  fresh?: boolean;
 }
 
 const tabs: Tab[] = [];
@@ -129,6 +133,7 @@ export function newTab(opts: { connId?: string | null; sql?: string; title?: str
 
 export function activate(tab: Tab) {
   active = tab;
+  tab.fresh = false;
   for (const t of tabs) t.el.style.display = t === tab ? "" : "none";
   paintTabs();
   paintToolbar();
@@ -138,6 +143,10 @@ export function activate(tab: Tab) {
 }
 
 export async function closeTab(tab: Tab) {
+  if (tab.ai?.running) {
+    toast("AI가 이 탭에서 쿼리를 실행 중입니다. 끝난 뒤에 닫으세요.", "warn");
+    return;
+  }
   if (tab.running) {
     toast("실행 중인 탭은 닫을 수 없습니다. 먼저 중지하세요.", "warn");
     return;
@@ -162,52 +171,190 @@ function setConn(tab: Tab, connId: string | null) {
   persist();
 }
 
+// ---- tab strip: horizontal (top) or vertical (left of the editor) ----
+
+interface TabLayout {
+  mode: "h" | "v";
+  collapsed: boolean;
+  width: number;
+  /** Vertical mode: tabs grouped under their connection. */
+  group: boolean;
+  /** Group keys (connection id, "" = none) folded shut. */
+  closedGroups: string[];
+}
+const layout: TabLayout = (() => {
+  const d: TabLayout = { mode: "h", collapsed: false, width: 220, group: false, closedGroups: [] };
+  try {
+    return { ...d, ...JSON.parse(localStorage.getItem("sqltree.tabLayout") || "{}") };
+  } catch {
+    return d;
+  }
+})();
+let vtabs: HTMLElement;
+let vsplit: HTMLElement;
+
+function saveLayout() {
+  localStorage.setItem("sqltree.tabLayout", JSON.stringify(layout));
+}
+
+function setLayout(patch: Partial<TabLayout>) {
+  Object.assign(layout, patch);
+  saveLayout();
+  applyLayout();
+  paintTabs();
+}
+
+function applyLayout() {
+  const v = layout.mode === "v";
+  tabBar.style.display = v ? "none" : "";
+  vtabs.style.display = v ? "" : "none";
+  vsplit.style.display = v && !layout.collapsed ? "" : "none";
+  vtabs.classList.toggle("collapsed", layout.collapsed);
+  vtabs.style.width = layout.collapsed ? "" : `${layout.width}px`;
+}
+
+function tabMenu(e: MouseEvent, t: Tab) {
+  e.preventDefault();
+  showMenu(e.clientX, e.clientY, [
+    { label: "이름 바꾸기", action: () => renameTab(t) },
+    { label: "복제", action: () => newTab({ connId: t.connId, sql: t.editor.getText(), title: t.title + " 복사" }) },
+    { sep: true, label: "" },
+    { label: "닫기", hint: `${modKey}+W`, action: () => closeTab(t) },
+    { label: "다른 탭 모두 닫기", action: () => tabs.filter((x) => x !== t).forEach((x) => closeTab(x)) },
+    ...(t.connId ? [{ label: "같은 연결의 탭 모두 닫기", action: () => tabs.filter((x) => x.connId === t.connId).forEach((x) => closeTab(x)) }] : []),
+  ]);
+}
+
+/** One tab (either strip). `opts.showConn`: show the connection name. */
+function tabEl(t: Tab, cls: string, opts: { showConn: boolean; compact?: boolean; index?: number }) {
+  const c = conn(t.connId);
+  const tip = `${t.title}\n${c ? `${c.name} (${KIND_LABEL[c.kind]})` : "연결 없음"}${t.ai ? ` · AI(${t.ai.client}) 실행 결과 탭` : ""}`;
+  return h(
+    "div",
+    {
+      class: `${cls}${t === active ? " on" : ""}${t.running || t.ai?.running ? " running" : ""}${t.fresh ? " fresh" : ""}`,
+      title: tip,
+      onmousedown: (e: MouseEvent) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          closeTab(t);
+        } else if (e.button === 0) activate(t);
+      },
+      oncontextmenu: (e: MouseEvent) => tabMenu(e, t),
+      ondblclick: () => renameTab(t),
+    },
+    h("span", { class: `etab-env env-dot-${c?.env ?? "none"}` }),
+    opts.compact ? h("span", { class: "vtab-num" }, String(opts.index ?? "")) : h("span", { class: "etab-title" }, t.title + (t.dirty && t.filePath ? " •" : "")),
+    !opts.compact && t.ai?.running ? h("span", { class: "etab-ai" }, "AI 실행 중") : null,
+    !opts.compact && opts.showConn && c ? h("span", { class: "etab-conn" }, c.name) : null,
+    opts.compact
+      ? null
+      : h(
+          "button",
+          {
+            class: "etab-x",
+            title: "닫기",
+            onmousedown: (e: MouseEvent) => e.stopPropagation(),
+            onclick: (e: MouseEvent) => {
+              e.stopPropagation();
+              closeTab(t);
+            },
+          },
+          icon("close"),
+        ),
+  );
+}
+
 function paintTabs() {
   clear(tabBar);
-  for (const t of tabs) {
-    const c = conn(t.connId);
-    const el = h(
-      "div",
-      {
-        class: `etab${t === active ? " on" : ""}${t.running ? " running" : ""}`,
-        title: c ? `${c.name} (${KIND_LABEL[c.kind]})` : "연결 없음",
-        onmousedown: (e: MouseEvent) => {
-          if (e.button === 1) {
-            e.preventDefault();
-            closeTab(t);
-          } else if (e.button === 0) activate(t);
-        },
-        oncontextmenu: (e: MouseEvent) => {
-          e.preventDefault();
-          showMenu(e.clientX, e.clientY, [
-            { label: "이름 바꾸기", action: () => renameTab(t) },
-            { label: "복제", action: () => newTab({ connId: t.connId, sql: t.editor.getText(), title: t.title + " 복사" }) },
-            { sep: true, label: "" },
-            { label: "닫기", hint: `${modKey}+W`, action: () => closeTab(t) },
-            { label: "다른 탭 모두 닫기", action: () => tabs.filter((x) => x !== t).forEach((x) => closeTab(x)) },
-          ]);
-        },
-        ondblclick: () => renameTab(t),
-      },
-      h("span", { class: `etab-env env-dot-${c?.env ?? "none"}` }),
-      h("span", { class: "etab-title" }, t.title + (t.dirty && t.filePath ? " •" : "")),
-      c ? h("span", { class: "etab-conn" }, c.name) : null,
+  for (const t of tabs) tabBar.append(tabEl(t, "etab", { showConn: true }));
+  tabBar.append(
+    h("button", { class: "etab-new", title: `새 SQL 편집기 (${modKey}+T)`, onclick: () => newTab() }, icon("plus")),
+    h("div", { class: "grow" }),
+    h("button", { class: "etab-new", title: "세로 탭으로 보기", onclick: () => setLayout({ mode: "v" }) }, icon("vtabs")),
+  );
+  paintVTabs();
+}
+
+function paintVTabs() {
+  if (!vtabs) return;
+  clear(vtabs);
+  const ib = (title: string, ic: Parameters<typeof icon>[0], fn: () => void, on = false) =>
+    h("button", { class: `icon-btn${on ? " on" : ""}`, title, onclick: fn }, icon(ic));
+  if (layout.collapsed) {
+    vtabs.append(
       h(
-        "button",
+        "div",
+        { class: "vtabs-head col" },
+        ib("탭 목록 펼치기", "expand", () => setLayout({ collapsed: false })),
+        ib(`새 SQL 편집기 (${modKey}+T)`, "plus", () => newTab()),
+      ),
+      h("div", { class: "vtabs-list" }, ...tabs.map((t, i) => tabEl(t, "vtab compact", { showConn: false, compact: true, index: i + 1 }))),
+    );
+    return;
+  }
+  vtabs.append(
+    h(
+      "div",
+      { class: "vtabs-head" },
+      h("span", { class: "vtabs-title" }, "탭 ", h("small", { class: "muted" }, String(tabs.length))),
+      h("div", { class: "grow" }),
+      ib(layout.group ? "연결별 묶음 끄기" : "연결별로 묶어 보기", "group", () => setLayout({ group: !layout.group }), layout.group),
+      ib(`새 SQL 편집기 (${modKey}+T)`, "plus", () => newTab()),
+      ib("가로 탭으로 보기", "htabs", () => setLayout({ mode: "h" })),
+      ib("탭 목록 접기", "collapse", () => setLayout({ collapsed: true })),
+    ),
+  );
+  const list = h("div", { class: "vtabs-list" });
+  vtabs.append(list);
+  if (!layout.group) {
+    for (const t of tabs) list.append(tabEl(t, "vtab", { showConn: true }));
+    return;
+  }
+  // Groups by connection, in the order their first tab appears.
+  const groups = new Map<string, Tab[]>();
+  for (const t of tabs) {
+    const k = t.connId ?? "";
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k)!.push(t);
+  }
+  for (const [k, list_] of groups) {
+    const c = conn(k);
+    const closed = layout.closedGroups.includes(k);
+    const hasActive = list_.includes(active!);
+    list.append(
+      h(
+        "div",
         {
-          class: "etab-x",
-          onmousedown: (e: MouseEvent) => e.stopPropagation(),
-          onclick: (e: MouseEvent) => {
-            e.stopPropagation();
-            closeTab(t);
+          class: `vgroup${hasActive ? " has-active" : ""}`,
+          title: c ? `${c.name} (${KIND_LABEL[c.kind]}) · ${c.user ? c.user + "@" : ""}${c.url || `${c.host}:${c.port}/${c.database}`}` : "연결 없음",
+          onclick: () => setLayout({ closedGroups: closed ? layout.closedGroups.filter((x) => x !== k) : [...layout.closedGroups, k] }),
+          oncontextmenu: (e: MouseEvent) => {
+            e.preventDefault();
+            showMenu(e.clientX, e.clientY, [
+              { label: "이 연결로 새 SQL 편집기", action: () => newTab({ connId: k || null }) },
+              { label: "이 묶음의 탭 모두 닫기", action: () => list_.forEach((x) => closeTab(x)) },
+            ]);
           },
         },
-        icon("close"),
+        h("span", { class: `chev${closed ? "" : " open"}` }, icon("chev", "ic-chev")),
+        h("span", { class: `env-dot env-dot-${c?.env ?? "none"}` }),
+        h("span", { class: "vgroup-name" }, c?.name ?? "연결 없음"),
+        c ? h("small", { class: "kind-tag" }, KIND_LABEL[c.kind]) : null,
+        h("small", { class: "muted" }, String(list_.length)),
+        h("button", {
+          class: "icon-btn vgroup-add",
+          title: "이 연결로 새 SQL 편집기",
+          onclick: (e: MouseEvent) => {
+            e.stopPropagation();
+            newTab({ connId: k || null });
+          },
+        }, icon("plus")),
       ),
     );
-    tabBar.append(el);
+    if (closed) continue;
+    for (const t of list_) list.append(tabEl(t, "vtab in-group", { showConn: false }));
   }
-  tabBar.append(h("button", { class: "etab-new", title: `새 SQL 편집기 (${modKey}+T)`, onclick: () => newTab() }, icon("plus")));
 }
 
 async function renameTab(t: Tab) {
@@ -238,7 +385,8 @@ export function paintToolbar() {
     h("button", { class: `tb-btn ${cls}`, title, onclick: fn, disabled }, label);
   const runBtn = tb(h("span", null, icon("play"), "실행"), `현재 문장 실행 (${modKey}+Enter)`, () => run(t, "statement"), "primary", t.running);
   const scriptBtn = tb(h("span", null, icon("playAll"), "스크립트"), `전체 실행 (${modKey}+Shift+Enter / F5)`, () => run(t, "script"), "", t.running);
-  const stopBtn = tb(h("span", null, icon("stop"), "중지"), "실행 중지", () => cancel(t), "danger-text", !t.running);
+  const aiRunning = !!t.ai?.running;
+  const stopBtn = tb(h("span", null, icon("stop"), "중지"), aiRunning ? "AI 실행 중지" : "실행 중지", () => cancel(t), "danger-text", !t.running && !aiRunning);
   const items: (HTMLElement | null)[] = [
     sel,
     o ? h("span", { class: "conn-state on", title: `${o.info.product ?? ""} ${o.info.version ?? ""}` }, "●") : h("span", { class: "conn-state", title: "연결 안 됨" }, "○"),
@@ -301,6 +449,12 @@ async function endTx(t: Tab, commit: boolean) {
 
 async function cancel(t: Tab) {
   if (!t.connId) return;
+  if (t.ai?.running) {
+    // The AI runs on its own connection: stop that one, not the user's.
+    await api.mcpCancel(t.connId).catch(() => {});
+    t.results.log("warn", "AI 실행 중지를 요청했습니다.");
+    return;
+  }
   await api.sqlCancel(t.connId).catch(() => {});
   t.results.log("warn", "중지를 요청했습니다.");
 }
@@ -315,6 +469,10 @@ function pickStatement(list: Statement[], cursor: number): Statement | undefined
 
 export async function run(t: Tab, mode: "statement" | "script") {
   if (t.running) return;
+  if (t.ai?.running) {
+    toast("AI가 이 탭에서 쿼리를 실행 중입니다. 끝난 뒤에 실행하세요.", "warn");
+    return;
+  }
   if (!t.connId) {
     toast("먼저 툴바에서 연결을 선택하세요.", "warn");
     return;
@@ -443,7 +601,7 @@ export async function openFile() {
 export function insertSql(sqlText: string, connId?: string | null, run_ = false) {
   let t = active;
   if (!t || (connId && t.connId !== connId)) {
-    t = tabs.find((x) => x.connId === connId && !x.running) ?? newTab({ connId: connId ?? null });
+    t = tabs.find((x) => x.connId === connId && !x.running && !x.ai?.running) ?? newTab({ connId: connId ?? null });
     activate(t);
   }
   const cur = t.editor.getText();
@@ -457,11 +615,77 @@ export function insertSql(sqlText: string, connId?: string | null, run_ = false)
   if (run_) run(t, "statement");
 }
 
+export interface AiRunEvent {
+  phase: "start" | "done";
+  runId: number;
+  connId: string;
+  client?: string;
+  connName?: string;
+  sql?: string;
+  reason?: string;
+  items?: ExecItem[];
+  error?: string;
+  cancelled?: boolean;
+}
+
+/**
+ * Mirrors an AI (MCP) run_query in the connection's AI tab. Never writes into the user's own
+ * tabs and never switches the active tab: the AI tab is reused only while it still holds the
+ * AI's last SQL (the user has not edited it) and nothing runs in it; otherwise a new one opens
+ * in the background. While the run lasts the tab is read-only and marked "AI 실행 중".
+ */
+export function aiRun(e: AiRunEvent) {
+  if (e.phase === "start") {
+    const sql = e.sql ?? "";
+    let t = tabs.find((x) => x.ai && x.connId === e.connId && !x.ai.running && !x.running && x.editor.getText() === x.ai.sql);
+    if (!t) t = newTab({ connId: e.connId, sql, title: `AI · ${e.connName ?? ""}`, activate: false });
+    else if (t.editor.getText() !== sql) t.editor.setText(sql);
+    t.dirty = false;
+    t.ai = { client: e.client ?? "AI", runId: e.runId, running: true, sql };
+    t.editor.setReadOnly(true);
+    t.results.busy(true, `AI(${t.ai.client}) 실행 중`);
+    paintTabs();
+    if (t === active) paintToolbar();
+    return;
+  }
+  const t = tabs.find((x) => x.ai?.runId === e.runId);
+  if (!t?.ai) return;
+  t.ai.running = false;
+  t.editor.setReadOnly(false);
+  t.results.busy(false);
+  if (e.error) {
+    t.results.show([]);
+    t.results.log("err", `AI(${t.ai.client}) 실행 실패: ${e.error}`, t.ai.sql);
+  } else {
+    t.results.show(e.items ?? [], { fetchable: false });
+    if (e.cancelled) t.results.log("warn", "AI 실행을 중지했습니다.");
+    t.results.log("info", `AI(${t.ai.client})가 실행한 결과입니다. AI에게 보낸 행까지만 있으니, 전체를 보려면 이 탭에서 다시 실행하세요.`);
+  }
+  if (t !== active) {
+    t.fresh = true;
+    toast(`AI 쿼리 결과가 '${t.title}' 탭에 있습니다.`, e.error ? "warn" : "info", 4000);
+  }
+  paintTabs();
+  if (t === active) paintToolbar();
+}
+
 export function initWorkspace(root: HTMLElement) {
   tabBar = h("div", { class: "etabs" });
   toolbar = h("div", { class: "toolbar" });
   area = h("div", { class: "tab-area" });
-  root.append(tabBar, toolbar, area);
+  vtabs = h("div", { class: "vtabs" });
+  vsplit = h("div", { class: "split-x" });
+  root.append(tabBar, h("div", { class: "ws-row" }, vtabs, vsplit, h("div", { class: "ws-main" }, toolbar, area)));
+  dragSplit(
+    vsplit,
+    "x",
+    (d) => {
+      layout.width = Math.max(140, Math.min(480, layout.width + d));
+      vtabs.style.width = `${layout.width}px`;
+    },
+    saveLayout,
+  );
+  applyLayout();
   try {
     const saved = JSON.parse(localStorage.getItem("sqltree.tabs") || "null");
     if (saved?.tabs?.length) {
