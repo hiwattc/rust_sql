@@ -1,12 +1,13 @@
 {
   "name": "sqltree",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "bridge": "bash scripts/build-bridge.sh",
+    "drivers": "bash scripts/fetch-drivers.sh",
     "tauri": "tauri"
   },
   "dependencies": {

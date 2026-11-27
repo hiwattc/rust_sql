@@ -47,12 +47,14 @@ use crate::store::{ConnConfig, Store};
 const CALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const RESULT_MAX: usize = 400 * 1024;
 
-pub const TOOLS: [&str; 9] = [
+pub const TOOLS: [&str; 11] = [
     "list_connections",
     "list_schemas",
     "list_tables",
     "describe_table",
     "run_query",
+    "explain_query",
+    "db_monitor",
     "open_in_editor",
     "get_editor",
     "get_result",
@@ -327,6 +329,25 @@ pub fn tools() -> Vec<Tool> {
             } })),
         ),
         Tool::new(
+            "explain_query",
+            "SQL 한 문장의 실행 계획과 sqltree의 자동 튜닝 진단(전체 스캔, 정렬, 인덱스 제안 등)을 돌려줌. 기본은 예상 계획(문장을 실행하지 않음, 변경 문장도 가능). analyze=true면 문장을 실제로 실행해 측정(SELECT만, Oracle/Tibero 제외). 튜닝 조언을 할 때는 이 결과와 describe_table의 인덱스를 함께 보고, 제안한 인덱스·재작성 쿼리는 open_in_editor로 사용자에게 넘길 것.",
+            obj(json!({ "type": "object", "required": ["connection", "sql"], "properties": {
+                "connection": conn,
+                "sql": { "type": "string", "description": "실행 계획을 볼 SQL 한 문장" },
+                "analyze": { "type": "boolean", "description": "실제로 실행해 측정 (기본 false, SELECT만)" },
+                "reason": reason
+            } })),
+        ),
+        ro(Tool::new(
+            "db_monitor",
+            "연결된 DB의 현재 세션·열린 트랜잭션·락 대기(누가 누구를 막는지)·보유 락을 조회 ('쿼리가 멈췄어', '락 걸렸나?' 같은 질문에). 컬럼 이름은 DB 종류와 관계없이 같음. 세션 종료는 하지 않음 — 필요하면 사용자에게 sqltree의 모니터(연결 우클릭 > 모니터)에서 종료하도록 안내할 것.",
+            obj(json!({ "type": "object", "required": ["connection"], "properties": {
+                "connection": conn,
+                "section": { "type": "string", "enum": ["all", "sessions", "transactions", "waits", "locks"], "description": "기본 all" },
+                "max_rows": { "type": "integer", "minimum": 1, "maximum": 500, "description": "섹션별 최대 행 (기본 100)" }
+            } })),
+        )),
+        Tool::new(
             "open_in_editor",
             "작성한 SQL을 sqltree의 새 편집기 탭에 넣어 사용자에게 보여 줌(실행하지 않음). 사용자가 검토 후 직접 실행. 위험하거나 긴 스크립트, 운영 DB 변경은 이 도구로 넘길 것.",
             obj(json!({ "type": "object", "required": ["sql"], "properties": {
@@ -360,7 +381,8 @@ pub fn tools() -> Vec<Tool> {
 const INSTRUCTIONS: &str = "sqltree는 사용자의 DB 쿼리 툴입니다. DB 비밀번호는 sqltree가 갖고 있고 이 도구로만 DB에 접근합니다. \
 먼저 list_connections로 연결 id와 종류(kind)를 확인하고, list_tables / describe_table로 구조를 본 뒤 그 DB 문법에 맞는 SQL을 쓰세요 \
 (oracle/tibero: ROWNUM·FETCH FIRST, mssql: TOP, mysql/mariadb/postgresql: LIMIT). 조회는 바로 실행되고, 변경 문장은 사용자의 승인이 필요합니다. \
-운영(env=prd) 연결에서는 특히 신중하게: 먼저 SELECT로 대상 행 수를 확인하고, 위험하거나 큰 변경은 open_in_editor로 사용자에게 넘기세요.";
+운영(env=prd) 연결에서는 특히 신중하게: 먼저 SELECT로 대상 행 수를 확인하고, 위험하거나 큰 변경은 open_in_editor로 사용자에게 넘기세요. \
+쿼리 튜닝을 부탁받으면 explain_query로 실행 계획과 자동 진단을 보고, describe_table로 인덱스를 확인한 뒤 제안하세요.";
 
 #[derive(Clone)]
 struct Handler {
@@ -574,6 +596,66 @@ impl Handler {
                 }
             }
             "run_query" => self.run_query(client, args, act).await,
+            "db_monitor" => {
+                let cfg = self.find(s(args, "connection"))?;
+                act.connection = cfg.name.clone();
+                let settings = app.state::<Store>().settings();
+                let db = app.state::<Db>();
+                let want = s(args, "section");
+                let with_locks = want.is_empty() || want == "all" || want == "locks";
+                let snap = crate::monitor::snapshot(&db, &cfg, &settings, with_locks).await.map_err(|e| e.user_message)?;
+                let max = args.get("max_rows").and_then(Value::as_u64).unwrap_or(100).clamp(1, 500) as usize;
+                let sections: Vec<Value> = snap
+                    .sections
+                    .iter()
+                    .filter(|x| (want.is_empty() || want == "all" || want == x.id) && !x.skipped)
+                    .map(|x| {
+                        let rows: Vec<Value> = x.rows.iter().take(max).map(|r| Value::Object(x.columns.iter().cloned().zip(r.iter().cloned()).collect())).collect();
+                        json!({ "section": x.id, "rows": rows, "total": x.rows.len(), "error": x.error, "hint": x.hint })
+                    })
+                    .collect();
+                let sm = &snap.summary;
+                act.summary = format!("세션 {} · 트랜잭션 {} · 락 대기 {}", sm.sessions, sm.transactions, sm.waits);
+                Ok(json!({ "connection": cfg.name, "kind": cfg.kind, "summary": snap.summary, "sections": sections }).to_string())
+            }
+            "explain_query" => {
+                let cfg = self.find(s(args, "connection"))?;
+                act.connection = cfg.name.clone();
+                let sql = s(args, "sql");
+                let actual = args.get("analyze").and_then(Value::as_bool) == Some(true);
+                act.summary = format!("실행 계획{}: {}", if actual { "(실제 실행)" } else { "" }, sql.chars().take(140).collect::<String>());
+                let settings = app.state::<Store>().settings();
+                if actual && !settings.mcp_auto_read {
+                    // Measuring runs the statement: same rule as a read through run_query.
+                    let r = self
+                        .hub
+                        .ask(
+                            client,
+                            "approve",
+                            json!({
+                                "connection": { "id": cfg.id, "name": cfg.name, "env": cfg.env, "kind": cfg.kind },
+                                "statements": guard::analyze(sql, crate::db::dialect(&cfg)),
+                                "reason": s(args, "reason"),
+                                "strong": false,
+                            }),
+                        )
+                        .await?;
+                    if !r.ok {
+                        act.decision = "rejected".into();
+                        return Err("사용자가 실행을 거부했습니다.".into());
+                    }
+                    act.decision = "approved".into();
+                }
+                let key = self.ensure(&cfg).await?;
+                let db = app.state::<Db>();
+                let plan = crate::explain::explain(&db, &key, &cfg, &settings, sql, actual).await.map_err(|e| e.user_message)?;
+                act.summary = format!("{} · 진단 {}건", act.summary, plan.advice.iter().filter(|a| a.level != "ok").count());
+                Ok(json!({
+                    "connection": cfg.name, "kind": cfg.kind, "actual": plan.actual, "sql": plan.sql,
+                    "plan": plan.raw, "totalCost": plan.total_cost, "totalMs": plan.total_ms, "notes": plan.notes, "advice": plan.advice,
+                })
+                .to_string())
+            }
             "open_in_editor" | "get_editor" | "get_result" => {
                 let mut a = args.clone();
                 if tool == "open_in_editor" && !s(args, "connection").is_empty() {

@@ -206,7 +206,12 @@ export function driversDialog() {
     const ds = await api.driversList();
     clear(list);
     for (const d of ds) {
-      const status = h("span", { class: `drv-status ${d.jars.length ? "ok" : "none"}` }, d.jars.length ? "설치됨" : "없음");
+      const bundled = d.jars.length > 0 && !d.jars.some((j) => j.startsWith(d.folder));
+      const status = h(
+        "span",
+        { class: `drv-status ${d.jars.length ? "ok" : "none"}`, title: bundled ? "앱에 포함된 드라이버입니다. 다른 버전을 받거나 jar를 추가하면 그쪽이 먼저 쓰입니다." : "" },
+        bundled ? "내장" : d.jars.length ? "설치됨" : "없음",
+      );
       const busy = (b: HTMLButtonElement, label: string, fn: () => Promise<void>) => async () => {
         const old = b.textContent;
         b.disabled = true;

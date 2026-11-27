@@ -1,6 +1,6 @@
 //! DBeaver connection settings: import from / export to a workspace's `.dbeaver` folder.
 //!
-//! - import: `data-sources*.json`, plus user names and saved passwords from the
+//! - import: `data-sources*.json` (or a `.dbp` project export archive), plus user names and saved passwords from the
 //!   `credentials-config.json` beside it. That file is encrypted with DBeaver's fixed built-in
 //!   key (AES-128-CBC, IV in the first 16 bytes) — obfuscation, not protection — so passwords
 //!   go straight into sqltree's vault (master password) and never to the UI.
@@ -129,12 +129,15 @@ fn same(a: &ConnConfig, b: &ConnConfig) -> bool {
     a.kind == b.kind && a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port && a.database == b.database && a.user == b.user
 }
 
-/// Reads a DBeaver `data-sources*.json` (and the `credentials-config.json` beside it).
+/// Reads a DBeaver `data-sources*.json` (and the `credentials-config.json` beside it), or a
+/// DBeaver project export archive (`.dbp`, a zip: File > Export > DBeaver > Project).
 /// Returns the connections of supported kinds and how many were skipped (other DBs).
 pub fn read(path: &Path) -> Result<(Vec<Found>, usize), AppError> {
-    let text = std::fs::read_to_string(path).map_err(|e| AppError::new("DBeaver 설정 파일을 읽지 못했습니다.", e))?;
-    let root: Value = serde_json::from_str(&text).map_err(|e| AppError::new("DBeaver 설정 파일(data-sources.json) 형식이 아닙니다.", e))?;
-    let conns = root.get("connections").and_then(Value::as_object).ok_or_else(|| AppError::new("DBeaver 설정 파일에 연결(connections)이 없습니다.", "no connections"))?;
+    let bytes = std::fs::read(path).map_err(|e| AppError::new("DBeaver 설정 파일을 읽지 못했습니다.", e))?;
+    if bytes.starts_with(b"PK\x03\x04") {
+        return read_archive(&bytes);
+    }
+    let root: Value = serde_json::from_slice(&bytes).map_err(|e| AppError::new("DBeaver 설정 파일(data-sources.json 또는 .dbp) 형식이 아닙니다.", e))?;
     let creds = path
         .parent()
         .map(|d| d.join("credentials-config.json"))
@@ -142,6 +145,61 @@ pub fn read(path: &Path) -> Result<(Vec<Found>, usize), AppError> {
         .and_then(|b| decrypt_credentials(&b))
         .unwrap_or(Value::Null);
     let mut out = Vec::new();
+    let skipped = parse(&root, &creds, "", "", &mut out)?;
+    out.sort_by(|a, b| (&a.config.folder, &a.config.name).cmp(&(&b.config.folder, &b.config.name)));
+    Ok((out, skipped))
+}
+
+/// A `.dbp` project archive: every `data-sources*.json` inside (one `.dbeaver` folder per
+/// project), with the `credentials-config.json` next to it when the export has one.
+/// With several projects, connection ids are prefixed by the file and folders by the project name.
+fn read_archive(bytes: &[u8]) -> Result<(Vec<Found>, usize), AppError> {
+    use std::io::Read;
+    let bad = |e: &dyn std::fmt::Display| AppError::new("DBeaver 프로젝트 파일(.dbp)을 읽지 못했습니다.", e.to_string());
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| bad(&e))?;
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).map_err(|e| bad(&e))?;
+        let name = f.name().map_err(|e| bad(&e))?.replace('\\', "/");
+        let base = name.rsplit('/').next().unwrap_or("");
+        let wanted = base == "credentials-config.json" || (base.starts_with("data-sources") && base.ends_with(".json"));
+        if f.is_dir() || !wanted || f.size() > 64 << 20 {
+            continue;
+        }
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).map_err(|e| bad(&e))?;
+        files.insert(name, buf);
+    }
+    let dir_of = |n: &str| n.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+    let sources: Vec<&String> = files.keys().filter(|n| !n.ends_with("credentials-config.json")).collect();
+    if sources.is_empty() {
+        return Err(AppError::new("DBeaver 프로젝트 파일에 연결 설정(data-sources.json)이 없습니다.", "no data-sources in archive"));
+    }
+    // Project name: the folder above `.dbeaver` (e.g. projects/General/.dbeaver/data-sources.json).
+    let project = |n: &str| {
+        let d = dir_of(n);
+        let d = d.strip_suffix("/.dbeaver").or_else(|| d.strip_suffix(".dbeaver")).unwrap_or(&d).trim_end_matches('/').to_string();
+        d.rsplit('/').next().unwrap_or("").to_string()
+    };
+    let projects: std::collections::BTreeSet<String> = sources.iter().map(|n| project(n)).collect();
+    let multi = sources.len() > 1;
+    let mut out = Vec::new();
+    let mut skipped = 0;
+    for name in &sources {
+        let root: Value = serde_json::from_slice(&files[*name]).map_err(|e| AppError::new("DBeaver 프로젝트 파일의 연결 설정 형식이 올바르지 않습니다.", format!("{name}: {e}")))?;
+        let cred_path = format!("{}/credentials-config.json", dir_of(name));
+        let creds = files.get(cred_path.trim_start_matches('/')).and_then(|b| decrypt_credentials(b)).unwrap_or(Value::Null);
+        let id_prefix = if multi { format!("{name}|") } else { String::new() };
+        let folder_prefix = if projects.len() > 1 { project(name) } else { String::new() };
+        skipped += parse(&root, &creds, &id_prefix, &folder_prefix, &mut out)?;
+    }
+    out.sort_by(|a, b| (&a.config.folder, &a.config.name).cmp(&(&b.config.folder, &b.config.name)));
+    Ok((out, skipped))
+}
+
+/// The connections of one data-sources document; returns how many were skipped.
+fn parse(root: &Value, creds: &Value, id_prefix: &str, folder_prefix: &str, out: &mut Vec<Found>) -> Result<usize, AppError> {
+    let conns = root.get("connections").and_then(Value::as_object).ok_or_else(|| AppError::new("DBeaver 설정 파일에 연결(connections)이 없습니다.", "no connections"))?;
     let mut skipped = 0;
     for (id, c) in conns {
         let cfg = &c["configuration"];
@@ -175,17 +233,20 @@ pub fn read(path: &Path) -> Result<(Vec<Found>, usize), AppError> {
             env: env_from(&str_of(&cfg["type"])).into(),
             read_only: c["read-only"].as_bool().unwrap_or(false),
             auto_commit: boot["autocommit"].as_bool().unwrap_or(true),
-            folder: str_of(&c["folder"]),
+            folder: match (folder_prefix, str_of(&c["folder"])) {
+                ("", f) => f,
+                (p, f) if f.is_empty() => p.to_string(),
+                (p, f) => format!("{p}/{f}"),
+            },
             color: String::new(),
             save_password: c["save-password"].as_bool().unwrap_or(false) && password.is_some(),
             init_sql,
             mcp_allowed: true,
             favorite: false,
         };
-        out.push(Found { source_id: id.clone(), config, password });
+        out.push(Found { source_id: format!("{id_prefix}{id}"), config, password });
     }
-    out.sort_by(|a, b| (&a.config.folder, &a.config.name).cmp(&(&b.config.folder, &b.config.name)));
-    Ok((out, skipped))
+    Ok(skipped)
 }
 
 pub fn preview(found: &[Found], existing: &[ConnConfig]) -> Vec<PreviewItem> {
@@ -292,6 +353,37 @@ mod tests {
         let enc = encrypt_credentials(&v).unwrap();
         assert_eq!(decrypt_credentials(&enc).unwrap(), v);
         assert!(decrypt_credentials(b"short").is_none());
+    }
+
+    #[test]
+    fn import_dbeaver_project_archive() {
+        use std::io::Write;
+        let ds = |id: &str, name: &str| json!({ "connections": { id: { "provider": "postgresql", "driver": "postgres-jdbc", "name": name, "save-password": true,
+            "configuration": { "host": "h", "port": "5432", "database": "d", "type": "dev" } } } }).to_string();
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut buf);
+            let o = zip::write::SimpleFileOptions::default();
+            z.start_file("meta.xml", o).unwrap();
+            z.write_all(b"<archive/>").unwrap();
+            z.start_file("projects/General/.dbeaver/data-sources.json", o).unwrap();
+            z.write_all(ds("pg-1", "일반 pg").as_bytes()).unwrap();
+            z.start_file("projects/General/.dbeaver/credentials-config.json", o).unwrap();
+            z.write_all(&encrypt_credentials(&json!({ "pg-1": { "#connection": { "user": "u", "password": "pw" } } })).unwrap()).unwrap();
+            z.start_file("projects/팀/.dbeaver/data-sources.json", o).unwrap();
+            z.write_all(ds("pg-1", "팀 pg").as_bytes()).unwrap();
+            z.finish().unwrap();
+        }
+        let file = std::env::temp_dir().join(format!("sqltree-{}.dbp", crate::store::new_id()));
+        std::fs::write(&file, buf.into_inner()).unwrap();
+        let (found, skipped) = read(&file).unwrap();
+        std::fs::remove_file(&file).ok();
+        assert_eq!((found.len(), skipped), (2, 0));
+        let g = found.iter().find(|f| f.config.name == "일반 pg").unwrap();
+        assert_eq!((g.config.folder.as_str(), g.config.user.as_str(), g.password.as_deref()), ("General", "u", Some("pw")));
+        let t = found.iter().find(|f| f.config.name == "팀 pg").unwrap();
+        assert_eq!((t.config.folder.as_str(), t.password.as_deref()), ("팀", None));
+        assert_ne!(g.source_id, t.source_id, "same DBeaver id in two projects stays distinct");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 // Result panel of an editor tab: one sub-tab per result set plus the message log.
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { api, type ExecItem, type RowsResult } from "./ipc";
+import { api, type ExecItem, type Plan, type RowsResult } from "./ipc";
+import { planView, type PlanCtx } from "./plan";
 import { Grid } from "./grid";
 import { valueViewer } from "./dialogs";
 import { state } from "./state";
@@ -12,6 +13,9 @@ interface Pane {
   sql?: string;
   elapsed?: number;
   fetchable?: boolean;
+  /** An execution plan instead of rows. */
+  plan?: Plan;
+  view?: HTMLElement;
 }
 
 export class ResultPanel {
@@ -110,6 +114,15 @@ export class ResultPanel {
     this.paint();
   }
 
+  /** Shows an execution plan (replacing the previous result sets). */
+  showPlan(plan: Plan, ctx: PlanCtx) {
+    const issues = plan.advice.filter((a) => a.level === "high" || a.level === "mid").length;
+    this.panes = [{ label: plan.actual ? "실행 계획 (실제)" : "실행 계획", plan, view: planView(plan, ctx), sql: plan.sql, elapsed: plan.elapsedMs }];
+    this.log(issues ? "warn" : "ok", `실행 계획${plan.actual ? "(실제 실행)" : ""} · ${plan.nodes.length}단계 · 진단 ${issues ? `${issues}건` : "문제 없음"} · ${fmtMs(plan.elapsedMs)}`, plan.sql);
+    this.active = 0;
+    this.paint();
+  }
+
   private makeGrid(r: RowsResult, pane: Pane, sql: string) {
     const table = /\bfrom\s+([A-Za-z0-9_."`$#\[\]]+)/i.exec(sql)?.[1];
     const g = new Grid(r.columns, r.rows, {
@@ -178,19 +191,25 @@ export class ResultPanel {
           "button",
           { class: `res-tab${i === this.active ? " on" : ""}`, onclick: () => ((this.active = i), this.paint()) },
           p.label,
-          h("small", null, `${p.grid?.rows.length.toLocaleString()}${p.grid?.hasMore ? "+" : ""}`),
+          p.plan
+            ? h("small", null, `${p.plan.advice.filter((a) => a.level === "high" || a.level === "mid").length || "✓"}`)
+            : h("small", null, `${p.grid?.rows.length.toLocaleString()}${p.grid?.hasMore ? "+" : ""}`),
         ),
       );
     });
     this.tabsEl.append(h("button", { class: `res-tab${this.active === -1 ? " on" : ""}`, onclick: () => ((this.active = -1), this.paint()) }, "메시지"));
     clear(this.bodyEl);
     if (this.active === -1) {
-      if (!this.msgEl.childElementCount) this.msgEl.append(h("div", { class: "empty" }, "실행: ", h("kbd", null, "Ctrl/⌘+Enter"), " 현재 문장 · ", h("kbd", null, "Ctrl/⌘+Shift+Enter"), " 스크립트 전체"));
+      if (!this.msgEl.childElementCount)
+        this.msgEl.append(
+          h("div", { class: "empty" }, "실행: ", h("kbd", null, "Ctrl/⌘+Enter"), " 현재 문장 · ", h("kbd", null, "Ctrl/⌘+Shift+Enter"), " 스크립트 전체 · ", h("kbd", null, "Ctrl/⌘+E"), " 실행 계획"),
+        );
       this.bodyEl.append(this.msgEl);
     } else {
       this.msgEl.querySelector(".empty")?.remove();
-      const g = this.panes[this.active].grid;
-      if (g) this.bodyEl.append(g.el);
+      const p = this.panes[this.active];
+      if (p.view) this.bodyEl.append(p.view);
+      else if (p.grid) this.bodyEl.append(p.grid.el);
     }
     this.paintTools();
   }

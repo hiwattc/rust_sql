@@ -99,6 +99,57 @@ export interface ExecItem {
   elapsedMs: number;
 }
 
+export interface PlanNode {
+  depth: number;
+  op: string;
+  object: string;
+  detail: string;
+  rows: number | null;
+  cost: number | null;
+  actualRows: number | null;
+  loops: number | null;
+  actualMs: number | null;
+  flag: string;
+}
+export interface Advice {
+  level: "high" | "mid" | "low" | "ok";
+  title: string;
+  detail: string;
+  fix: string | null;
+  node: number | null;
+}
+export interface Plan {
+  kind: string;
+  actual: boolean;
+  sql: string;
+  nodes: PlanNode[];
+  raw: string;
+  advice: Advice[];
+  notes: string[];
+  totalCost: number | null;
+  totalMs: number | null;
+  elapsedMs: number;
+}
+
+export interface MonitorSection {
+  id: "sessions" | "transactions" | "waits" | "locks";
+  title: string;
+  columns: string[];
+  rows: unknown[][];
+  error: string | null;
+  hint: string | null;
+  sessionCol: string | null;
+  /** Not read this time (held locks: only while their tab is shown). */
+  skipped: boolean;
+}
+export interface MonitorSnapshot {
+  kind: string;
+  sections: MonitorSection[];
+  summary: { sessions: number; active: number; transactions: number; oldestTxSec: number | null; waits: number; locks: number | null };
+  elapsedMs: number;
+  actions: ("kill" | "cancel")[];
+}
+
 export type Decision = { kind: "allow" } | { kind: "confirm"; strong: boolean } | { kind: "block"; reason: string };
 
 export type Outcome =
@@ -191,6 +242,10 @@ export const api = {
   connOpenList: () => invoke<OpenInfo[]>("conn_open_list"),
   sqlAnalyze: (kind: string, sql: string) => invoke<Statement[]>("sql_analyze", { kind, sql }),
   sqlExecute: (id: string, sql: string, confirmed: boolean, maxRows: number | null) => invoke<Outcome>("sql_execute", { id, sql, confirmed, maxRows }),
+  sqlExplain: (id: string, sql: string, actual: boolean) => invoke<Plan>("sql_explain", { id, sql, actual }),
+  monitorSnapshot: (id: string, withLocks: boolean) => invoke<MonitorSnapshot>("monitor_snapshot", { id, withLocks }),
+  monitorKill: (id: string, session: string, mode: "kill" | "cancel", confirmed: boolean) => invoke<string>("monitor_kill", { id, session, mode, confirmed }),
+  monitorClose: (id: string) => invoke<void>("monitor_close", { id }),
   sqlCancel: (id: string) => invoke<boolean>("sql_cancel", { id }),
   sqlFetch: (id: string, maxRows: number) => invoke<{ rows: (string | null)[][]; hasMore: boolean; elapsedMs: number }>("sql_fetch", { id, maxRows }),
   txSetAutoCommit: (id: string, value: boolean) => invoke<boolean>("tx_set_autocommit", { id, value }),

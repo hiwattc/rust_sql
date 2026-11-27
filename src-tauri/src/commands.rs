@@ -424,6 +424,33 @@ pub async fn sql_execute(
     .await
 }
 
+/// Execution plan of one statement (estimate, or `actual`: run and measured — reads only).
+#[tauri::command]
+pub async fn sql_explain(store: State<'_, Store>, db: State<'_, Db>, id: String, sql: String, actual: bool) -> Result<crate::explain::Plan, AppError> {
+    let cfg = cfg_of(&store, &id)?;
+    crate::explain::explain(&db, &id, &cfg, &store.settings(), &sql, actual).await
+}
+
+/// Sessions, transactions and locks of a connection (on its own monitor connection).
+#[tauri::command]
+pub async fn monitor_snapshot(store: State<'_, Store>, db: State<'_, Db>, id: String, with_locks: bool) -> Result<crate::monitor::Snapshot, AppError> {
+    let cfg = cfg_of(&store, &id)?;
+    crate::monitor::snapshot(&db, &cfg, &store.settings(), with_locks).await
+}
+
+/// Ends a session ("kill") or its running statement ("cancel"); `confirmed` after the user's OK.
+#[tauri::command]
+pub async fn monitor_kill(store: State<'_, Store>, db: State<'_, Db>, id: String, session: String, mode: String, confirmed: bool) -> Result<String, AppError> {
+    let cfg = cfg_of(&store, &id)?;
+    crate::monitor::kill(&db, &cfg, &store.settings(), &session, &mode, confirmed).await
+}
+
+#[tauri::command]
+pub async fn monitor_close(db: State<'_, Db>, id: String) -> Result<(), AppError> {
+    db.close(&crate::monitor::monitor_key(&id)).await;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn sql_cancel(db: State<'_, Db>, id: String) -> Result<bool, AppError> {
     Ok(db.cancel(&id).await)

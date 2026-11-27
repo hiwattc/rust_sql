@@ -97,6 +97,7 @@ export interface EditorKeys {
   runScript: () => void;
   format: () => void;
   save: () => void;
+  explain: (actual: boolean) => void;
 }
 
 export function createEditor(parent: HTMLElement, doc: string, kind: Kind | undefined, keys: EditorKeys, onChange: (text: string) => void): EditorHandle {
@@ -119,6 +120,8 @@ export function createEditor(parent: HTMLElement, doc: string, kind: Kind | unde
       { key: "F5", run: () => (keys.runScript(), true) },
       { key: "Mod-Shift-f", run: () => (keys.format(), true) },
       { key: "Mod-s", run: () => (keys.save(), true), preventDefault: true },
+      { key: "Mod-e", run: () => (keys.explain(false), true), preventDefault: true },
+      { key: "Mod-Shift-e", run: () => (keys.explain(true), true), preventDefault: true },
     ]),
   );
   let flashTimer: number | undefined;

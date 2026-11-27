@@ -9,7 +9,8 @@ import { on, state } from "./state";
 import { themeById } from "./themes";
 import { h, icon, isMac, modKey, put, showMenu } from "./util";
 import { exportDbeaver, importDbeaver } from "./dbeaver";
-import { insertSql, newTab, openFile } from "./workspace";
+import { activeTab, insertSql, newTab, openFile } from "./workspace";
+import { monitorDialog } from "./monitor";
 
 export function initTitlebar(root: HTMLElement) {
   const win = getCurrentWindow();
@@ -75,6 +76,17 @@ export function initTitlebar(root: HTMLElement) {
       menuBtn("새 쿼리", `새 SQL 편집기 (${modKey}+T)`, () => newTab()),
       menuBtn("열기", `SQL 파일 열기 (${modKey}+O)`, () => openFile()),
       menuBtn("기록", `쿼리 기록 (${modKey}+Shift+H)`, () => historyDialog((sql, id) => insertSql(sql, id || null)), icon("history")),
+      menuBtn("모니터", "DB 세션·트랜잭션·락 모니터", (e?: MouseEvent) => {
+        const cur = activeTab()?.connId;
+        if (cur) return monitorDialog(cur);
+        const r = (e?.currentTarget as HTMLElement | undefined)?.getBoundingClientRect();
+        const list = [...state.conns].sort((a, b) => Number(state.open.has(b.id)) - Number(state.open.has(a.id)) || a.name.localeCompare(b.name));
+        showMenu(
+          r ? r.left : 200,
+          r ? r.bottom + 2 : 40,
+          list.length ? list.map((c) => ({ label: `${state.open.has(c.id) ? "● " : ""}${c.name}`, action: () => monitorDialog(c.id) })) : [{ label: "연결이 없습니다", disabled: true, action: () => {} }],
+        );
+      }, icon("pulse")),
       menuBtn("드라이버", "JDBC 드라이버 관리", () => driversDialog(), icon("plug")),
       menuBtn("DBeaver", "DBeaver 연결 설정 가져오기 / 내보내기", (e?: MouseEvent) => {
         const r = (e?.currentTarget as HTMLElement | undefined)?.getBoundingClientRect();

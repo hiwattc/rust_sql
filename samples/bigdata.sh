@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # 대용량 조회 테스트용: 샘플 DB에 big_orders 테이블(기본 100만 행)을 만든다. 여러 번 실행해도 됨(DROP 후 재생성).
 #   samples/bigdata.sh                 5개 DB 전부
-#   samples/bigdata.sh mysql pg        일부만 (mysql mariadb pg mssql oracle)
+#   samples/bigdata.sh mysql pg        일부만 (mysql mariadb pg mssql oracle tibero)
+#   samples/bigdata.sh tibero          Tibero (기본 대상에는 없음: 라이선스 필요, samples/tibero/README.md)
 #   ROWS=200000 samples/bigdata.sh     행 수 변경 (최대 1,000,000)
 # 데이터는 DB 안에서 SQL로 생성하므로 네트워크로 행을 보내지 않는다.
 set -euo pipefail
 cd "$(dirname "$0")"
-dc() { docker compose -f docker-compose.yml "$@"; }
+dc() { docker compose -f docker-compose.yml --profile tibero "$@"; }
 N=${ROWS:-1000000}
 [ "$N" -ge 1 ] && [ "$N" -le 1000000 ] || { echo "ROWS는 1~1000000"; exit 1; }
 targets=("$@"); [ ${#targets[@]} -eq 0 ] && targets=(mysql mariadb pg mssql oracle)
@@ -73,6 +74,13 @@ EXEC DBMS_STATS.GATHER_TABLE_STATS(USER, 'BIG_ORDERS');
 SELECT COUNT(*) FROM big_orders;
 exit"
 
+# Tibero: Oracle과 같은 SQL, 단 DROP TABLE IF EXISTS 대신 블록으로 지운다.
+tibero_sql=$(printf '%s\n' "$oracle_sql" | sed \
+  -e "s|^DROP TABLE IF EXISTS big_orders PURGE;|BEGIN EXECUTE IMMEDIATE 'DROP TABLE big_orders PURGE'; EXCEPTION WHEN OTHERS THEN NULL; END;\\
+/|" \
+  -e "s|^EXEC \(DBMS_STATS.*;\)$|BEGIN \1 END;\\
+/|")
+
 run() {
   local name=$1; shift
   local t0=$SECONDS
@@ -94,7 +102,8 @@ for t in "${targets[@]}"; do
     pg)      run PostgreSQL dc exec -T postgres psql -v ON_ERROR_STOP=1 -q -U shop -d shop -tA -c "$pg_sql" || fail=1 ;;
     mssql)   run "SQL Server" sh -c 'printf "%s\n" "$1" | docker compose -f docker-compose.yml exec -T mssql sh -c "cat > /tmp/big.sql && /opt/mssql-tools18/bin/sqlcmd -C -b -f 65001 -S localhost -U sa -P \"Sample#2026\" -d shop -h -1 -W -i /tmp/big.sql"' _ "$mssql_sql" || fail=1 ;;
     oracle)  run Oracle     sh -c 'printf "%s\n" "$1" | docker compose -f docker-compose.yml exec -T -e NLS_LANG=AMERICAN_AMERICA.AL32UTF8 oracle sqlplus -s "app/\"Sample#2026\"@//localhost/FREEPDB1"' _ "$oracle_sql" || fail=1 ;;
-    *) echo "알 수 없는 대상: $t (mysql mariadb pg mssql oracle)"; fail=1 ;;
+    tibero)  run Tibero     sh -c 'printf "%s\n" "$1" | docker compose -f docker-compose.yml --profile tibero exec -T tibero bash -c "source ~/.bashrc; TB_NLS_LANG=UTF8 tbsql -s app/Sample#2026"' _ "$tibero_sql" || fail=1 ;;
+    *) echo "알 수 없는 대상: $t (mysql mariadb pg mssql oracle tibero)"; fail=1 ;;
   esac
 done
 exit $fail

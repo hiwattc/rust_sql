@@ -7,3 +7,6 @@ bridge/dist/
 drivers/
 .DS_Store
 *.log
+
+# Tibero 라이선스 (samples/tibero/README.md)
+samples/tibero/license.xml

@@ -6,6 +6,7 @@ import { btn, confirmSimple, connectionDialog, modal, promptText, textViewer } f
 import { conn, on, reloadConns, state } from "./state";
 import { activate, allTabs, insertSql, newTab } from "./workspace";
 import { historyDialog } from "./panels";
+import { monitorDialog } from "./monitor";
 import { clear, copyText, errText, h, icon, showMenu, toast } from "./util";
 
 const expanded = new Set<string>();
@@ -445,6 +446,7 @@ function connMenu(e: MouseEvent, c: ConnConfig) {
     { label: "새 SQL 편집기", action: async () => (await ensureOpen(c.id)) && newTab({ connId: c.id }) },
     { label: "새로고침", disabled: !isOpen, action: () => (dropCache(c.id), loadSchemas(c)) },
     { label: "쿼리 기록…", action: () => historyDialog((sql, id) => insertSql(sql, id || c.id), { connId: c.id }) },
+    { label: "모니터 (세션·트랜잭션·락)…", action: () => monitorDialog(c.id) },
     { sep: true, label: "" },
     { label: "편집…", action: () => connectionDialog(c) },
     { label: "복제…", action: () => connectionDialog(c, true) },

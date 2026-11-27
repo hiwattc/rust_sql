@@ -1,4 +1,5 @@
-// DBeaver connection settings: import (data-sources.json + credentials-config.json beside it)
+// DBeaver connection settings: import (data-sources.json + credentials-config.json beside it,
+// or a .dbp project export archive)
 // and export (a data-sources-sqltree.json DBeaver picks up next to its own files).
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, KIND_LABEL, type Kind } from "./ipc";
@@ -51,9 +52,12 @@ function checkList<T>(items: T[], checked: (t: T) => boolean, row: (t: T) => Nod
 export async function importDbeaver() {
   const dir = await api.dbeaverDefaultDir().catch(() => null);
   const path = await openDialog({
-    title: "DBeaver data-sources.json 선택",
+    title: "DBeaver 설정 파일 선택 (data-sources.json 또는 프로젝트 내보내기 .dbp)",
     defaultPath: dir ? `${dir}/data-sources.json` : undefined,
-    filters: [{ name: "DBeaver data-sources", extensions: ["json"] }],
+    filters: [
+      { name: "DBeaver 설정 (data-sources.json, .dbp)", extensions: ["json", "dbp"] },
+      { name: "모든 파일", extensions: ["*"] },
+    ],
   });
   if (!path || Array.isArray(path)) return;
   let preview: { items: DbeaverItem[]; skipped: number };

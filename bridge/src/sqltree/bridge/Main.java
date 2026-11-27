@@ -405,6 +405,9 @@ public final class Main {
             String sql = str(req, "sql");
             int maxRows = Math.max(1, num(req, "maxRows", 500));
             int timeout = num(req, "timeoutSec", 0);
+            // drainRows: read past maxRows and drop the rest, then go on to the next result
+            // sets (no cursor kept) — for plans that come after the query's own rows.
+            boolean drain = bool(req, "drainRows", false);
             long t0 = System.nanoTime();
             Statement st = conn.createStatement();
             boolean keep = false;
@@ -427,6 +430,10 @@ public final class Main {
                         res.put("columns", columns(rs, c));
                         boolean more = page(c, maxRows, res);
                         results.add(res);
+                        if (more && drain) {
+                            while (rs.next()) { }
+                            more = false;
+                        }
                         if (more) {
                             cursor = c;
                             keep = true;

@@ -410,6 +410,18 @@ fn classify(sql: &str, dialect: Dialect) -> (Risk, String, Vec<String>) {
             reasons.push("프로시저 실행: 안에서 무엇을 바꾸는지 알 수 없습니다.".into());
             Risk::Write
         }
+        // MariaDB `ANALYZE [FORMAT=JSON] <statement>`: runs the statement and reports its plan.
+        "ANALYZE" if w.get(1).is_some_and(|x| matches!(x.text.as_str(), "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "WITH" | "FORMAT" | "REPLACE")) => {
+            let inner_start = w.iter().position(|x| matches!(x.text.as_str(), "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "WITH"));
+            match inner_start {
+                Some(p) if w[p].text != "SELECT" && w[p].text != "WITH" => {
+                    reasons.push("ANALYZE는 문장을 실제로 실행합니다.".into());
+                    let k = w[p].text.clone();
+                    return classify_dml(&k, &w[p..], sql, reasons);
+                }
+                _ => Risk::Read,
+            }
+        }
         "COPY" | "LOAD" | "LOCK" | "FLUSH" | "ANALYZE" | "VACUUM" | "OPTIMIZE" | "REINDEX" | "CLUSTER" | "REFRESH" | "MSCK" => {
             reasons.push(format!("{first}: 데이터나 잠금 상태를 바꿉니다."));
             Risk::Write
@@ -607,6 +619,11 @@ mod tests {
         assert_eq!(risk("alter table t drop column c"), Risk::Danger);
         assert_eq!(risk("with x as (select 1) delete from t"), Risk::Danger);
         assert_eq!(risk("explain analyze delete from t"), Risk::Danger);
+        assert_eq!(risk("analyze select * from t"), Risk::Read);
+        assert_eq!(risk("analyze format=json select 1"), Risk::Read);
+        assert_eq!(risk("analyze delete from t where id = 1"), Risk::Write);
+        assert_eq!(risk("analyze delete from t"), Risk::Danger);
+        assert_eq!(risk("analyze table t"), Risk::Write);
         assert_eq!(risk("merge into t using s on (t.id=s.id) when matched then delete"), Risk::Danger);
     }
 

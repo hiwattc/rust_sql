@@ -55,7 +55,28 @@ services:
       timeout: 10s
       retries: 60
       start_period: 30s
+  # Tibero: 라이선스가 있어야 기동되므로 프로필로 분리 (samples/setup.sh tibero).
+  # TechNet 데모 라이선스를 호스트명 sqltree-tibero 로 발급받아 samples/tibero/license.xml 로 두세요.
+  tibero:
+    profiles: ["tibero"]
+    image: tiberoofficial/tibero:7.2.6
+    platform: linux/amd64          # x86_64 전용 이미지 (Apple Silicon은 OrbStack/Rosetta로 실행)
+    container_name: sqltree-sample-tibero
+    hostname: sqltree-tibero       # 라이선스의 호스트명과 같아야 기동됨
+    environment: { TB_ROOT_PASSWORD: "Sample#2026", TB_USER: app, TB_PASSWORD: "Sample#2026", TB_SID: tibero }
+    ports: ["127.0.0.1:28629:8629"]
+    volumes:
+      - ./tibero/license.xml:/opt/tibero7/license/license.xml:ro
+      - tibero-db:/opt/tibero7/database
+      - ./init:/init:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep tbsvr >/dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 90
+      start_period: 60s
 
 volumes:
+  tibero-db:
   mssql-data:
   oracle-db:

@@ -1,6 +1,6 @@
 [package]
 name = "sqltree"
-version = "0.2.0"
+version = "0.3.0"
 description = "JDBC-based SQL query tool with a danger guard and an MCP server for Claude Code"
 edition = "2024"
 
@@ -34,6 +34,8 @@ schemars = "1.2.3"
 tauri-plugin-clipboard-manager = "2"
 aes = "0.8"
 cbc = { version = "0.1", features = ["block-padding"] }
+zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
+regex = "1.13.2"
 
 [profile.release]
 codegen-units = 1

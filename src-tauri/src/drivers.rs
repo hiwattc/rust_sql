@@ -1,7 +1,7 @@
 //! JDBC driver catalog: per database kind, the driver class, the default port, how the JDBC URL
 //! is built and where the jar can be downloaded (Maven Central). Jars live in
-//! `<config>/drivers/<kind>/` (downloaded or imported by the user) and, for offline installs,
-//! in the app's bundled `resources/drivers/<kind>/`.
+//! `<config>/drivers/<kind>/` (downloaded or imported by the user) and in the app's bundled
+//! `resources/drivers/<kind>/` (staged at build time by scripts/fetch-drivers.sh); the user's win.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -99,20 +99,23 @@ pub fn def(kind: &str) -> Option<&'static DriverDef> {
 }
 
 /// Jars found for `kind` in the user folder and the bundled resource folder.
+/// The jars of `kind` from the first folder that has any: the user's own (downloaded or added)
+/// before the ones bundled with the app, never a mix — two versions of a driver on one class
+/// path load unpredictably.
 pub fn jars(dirs: &[PathBuf], kind: &str) -> Vec<PathBuf> {
-    let mut out = Vec::new();
     for d in dirs {
-        let dir = d.join(kind);
-        if let Ok(rd) = std::fs::read_dir(&dir) {
+        if let Ok(rd) = std::fs::read_dir(d.join(kind)) {
             let mut v: Vec<PathBuf> = rd
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("jar")))
                 .collect();
-            v.sort();
-            out.extend(v);
+            if !v.is_empty() {
+                v.sort();
+                return v;
+            }
         }
     }
-    out
+    Vec::new()
 }
 
 pub fn file_name(maven_path: &str) -> &str {
@@ -199,6 +202,22 @@ pub fn import(user_dir: &Path, kind: &str, src: &Path) -> std::io::Result<PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_jars_shadow_bundled() {
+        let base = std::env::temp_dir().join(format!("sqltree-jars-{}", crate::store::new_id()));
+        let (user, bundled) = (base.join("user"), base.join("bundled"));
+        for (dir, file) in [(&bundled, "pg-42.7.jar"), (&bundled, "NOTICE.txt"), (&user, "readme.txt")] {
+            std::fs::create_dir_all(dir.join("postgresql")).unwrap();
+            std::fs::write(dir.join("postgresql").join(file), b"x").unwrap();
+        }
+        let dirs = vec![user.clone(), bundled.clone()];
+        assert_eq!(jars(&dirs, "postgresql"), vec![bundled.join("postgresql/pg-42.7.jar")], "no user jar: bundled");
+        std::fs::write(user.join("postgresql/pg-42.8.jar"), b"x").unwrap();
+        assert_eq!(jars(&dirs, "postgresql"), vec![user.join("postgresql/pg-42.8.jar")], "user jar wins, no mix");
+        assert!(jars(&dirs, "tibero").is_empty());
+        std::fs::remove_dir_all(&base).ok();
+    }
 
     fn cfg(kind: &str, db: &str) -> ConnConfig {
         ConnConfig { kind: kind.into(), host: "db1".into(), database: db.into(), ..Default::default() }

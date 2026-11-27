@@ -13,9 +13,11 @@ pub mod db;
 pub mod dbeaver;
 pub mod drivers;
 pub mod error;
+pub mod explain;
 pub mod guard;
 pub mod history;
 pub mod mcp;
+pub mod monitor;
 pub mod secrets;
 pub mod store;
 
@@ -120,6 +122,10 @@ pub fn run() {
             commands::conn_open_list,
             commands::sql_analyze,
             commands::sql_execute,
+            commands::sql_explain,
+            commands::monitor_snapshot,
+            commands::monitor_kill,
+            commands::monitor_close,
             commands::sql_cancel,
             commands::sql_fetch,
             commands::tx_set_autocommit,

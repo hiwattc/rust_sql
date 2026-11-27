@@ -97,6 +97,7 @@ export function newTab(opts: { connId?: string | null; sql?: string; title?: str
       runScript: () => run(tab, "script"),
       format: () => formatTab(tab),
       save: () => saveTab(tab),
+      explain: (actual) => explain(tab, actual),
     },
     () => {
       if (!tab.dirty) {
@@ -387,6 +388,15 @@ export function paintToolbar() {
   const scriptBtn = tb(h("span", null, icon("playAll"), "스크립트"), `전체 실행 (${modKey}+Shift+Enter / F5)`, () => run(t, "script"), "", t.running);
   const aiRunning = !!t.ai?.running;
   const stopBtn = tb(h("span", null, icon("stop"), "중지"), aiRunning ? "AI 실행 중지" : "실행 중지", () => cancel(t), "danger-text", !t.running && !aiRunning);
+  const estimateOnly = c && ["oracle", "tibero"].includes(c.kind);
+  const planBtn = tb(h("span", null, icon("plan"), "실행 계획"), `예상 실행 계획과 튜닝 진단 (${modKey}+E) — 쿼리를 실행하지 않습니다`, () => explain(t, false), "", t.running);
+  const actualBtn = tb(
+    "실측",
+    estimateOnly ? "Oracle/Tibero는 예상 실행 계획만 볼 수 있습니다" : `쿼리를 실제로 실행해 단계별 행 수·시간을 잽니다 (${modKey}+Shift+E, SELECT만)`,
+    () => explain(t, true),
+    "",
+    t.running || !!estimateOnly,
+  );
   const items: (HTMLElement | null)[] = [
     sel,
     o ? h("span", { class: "conn-state on", title: `${o.info.product ?? ""} ${o.info.version ?? ""}` }, "●") : h("span", { class: "conn-state", title: "연결 안 됨" }, "○"),
@@ -394,6 +404,9 @@ export function paintToolbar() {
     runBtn,
     scriptBtn,
     stopBtn,
+    h("div", { class: "tb-sep" }),
+    planBtn,
+    actualBtn,
     h("div", { class: "tb-sep" }),
     tb(icon("format"), `SQL 정리 (${modKey}+Shift+F)`, () => formatTab(t)),
     tb(icon("open"), "SQL 파일 열기", () => openFile()),
@@ -465,6 +478,64 @@ function pickStatement(list: Statement[], cursor: number): Statement | undefined
   if (inside) return inside;
   const before = [...list].reverse().find((s) => s.to < cursor);
   return before ?? list.find((s) => s.from > cursor);
+}
+
+/** The text to explain: the selection, or the statement under the cursor. */
+async function statementText(t: Tab, kind: string): Promise<{ text: string; base: number } | null> {
+  const sel = t.editor.selection();
+  if (sel.text.trim()) return { text: sel.text, base: sel.from };
+  const all = t.editor.getText();
+  const s = pickStatement(await api.sqlAnalyze(kind, all), t.editor.cursor());
+  return s ? { text: all.slice(s.from, s.to), base: s.from } : null;
+}
+
+/** Execution plan of the current statement with tuning advice (`actual`: run and measure). */
+export async function explain(t: Tab, actual: boolean) {
+  if (t.running) return;
+  if (t.ai?.running) {
+    toast("AI가 이 탭에서 쿼리를 실행 중입니다. 끝난 뒤에 보세요.", "warn");
+    return;
+  }
+  if (!t.connId) {
+    toast("먼저 툴바에서 연결을 선택하세요.", "warn");
+    return;
+  }
+  const c = conn(t.connId);
+  if (!c) return;
+  if (actual && ["oracle", "tibero"].includes(c.kind)) {
+    toast("Oracle/Tibero는 예상 실행 계획만 볼 수 있습니다.", "warn");
+    return;
+  }
+  const picked = await statementText(t, c.kind);
+  if (!picked || !picked.text.trim()) {
+    toast("실행 계획을 볼 SQL이 없습니다.", "warn");
+    return;
+  }
+  if (actual && c.env === "prd" && !(await confirmSimple("운영 DB에서 실제 실행", `'${c.name}'(운영)에서 이 쿼리를 실제로 실행해 측정합니다. 무거운 쿼리면 DB에 부하를 줄 수 있습니다. 계속할까요?`, "실행"))) return;
+  const o = await ensureOpen(t.connId);
+  if (!o) return;
+  t.running = true;
+  paintTabs();
+  paintToolbar();
+  t.results.busy(true, actual ? "실제 실행해 측정 중" : "실행 계획 조회 중");
+  try {
+    const plan = await api.sqlExplain(t.connId, picked.text, actual);
+    t.editor.flash(picked.base, picked.base + picked.text.length);
+    t.results.showPlan(plan, {
+      connId: t.connId,
+      insert: (sql) => insertSql(sql, t.connId),
+      rerun: (a) => explain(t, a),
+    });
+  } catch (e) {
+    t.results.log("err", errText(e), picked.text);
+    t.results.show([]);
+    toast(errText(e), "error", 6000);
+  } finally {
+    t.running = false;
+    t.results.busy(false);
+    paintTabs();
+    paintToolbar();
+  }
 }
 
 export async function run(t: Tab, mode: "statement" | "script") {

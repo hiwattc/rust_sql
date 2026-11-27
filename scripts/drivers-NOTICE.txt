@@ -1,0 +1,24 @@
+sqltree에 함께 배포하는 JDBC 드라이버 / JDBC drivers bundled with sqltree
+=========================================================================
+
+아래 드라이버는 수정하지 않은 원본 jar이며(Maven Central), 각자의 라이선스를 따릅니다.
+sqltree는 이 jar를 별도 Java 프로세스(JDBC 브리지)에서 그대로 불러 씁니다.
+The jars below are unmodified upstream binaries from Maven Central, each under its own license.
+
+mysql/       MySQL Connector/J — GPL-2.0 with the Universal FOSS Exception
+             라이선스: licenses/mysql-connector-j-LICENSE.txt, licenses/GPL-2.0.txt
+             소스: https://github.com/mysql/mysql-connector-j (버전 태그와 같은 소스)
+mariadb/     MariaDB Connector/J — LGPL-2.1
+             라이선스: licenses/LGPL-2.1.txt
+             소스: https://github.com/mariadb-corporation/mariadb-connector-j
+postgresql/  PostgreSQL JDBC — BSD-2-Clause (jar 안 META-INF/LICENSE)
+             소스: https://github.com/pgjdbc/pgjdbc
+mssql/       Microsoft JDBC Driver for SQL Server — MIT
+             라이선스: licenses/mssql-jdbc-LICENSE.txt
+             소스: https://github.com/microsoft/mssql-jdbc
+oracle/      Oracle JDBC (ojdbc11, orai18n) — Oracle Free Use Terms and Conditions (jar 안 META-INF/license.txt)
+             https://www.oracle.com/downloads/licenses/oracle-free-license.html
+
+각 폴더의 SOURCES.txt에 jar의 다운로드 주소가 있습니다.
+다른 버전을 쓰려면 앱의 드라이버 관리에서 다운로드하거나 jar를 추가하세요 — 사용자가 넣은 드라이버가 먼저 쓰입니다.
+Tibero JDBC는 재배포할 수 없어 포함하지 않습니다 (드라이버 관리 > jar 추가).

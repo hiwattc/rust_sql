@@ -147,3 +147,6 @@ SELECT o.id AS order_id, c.name AS customer, o.ordered_at, o.status,
 ALTER TABLE customers COMMENT = '고객';
 ALTER TABLE orders COMMENT = '주문';
 ALTER TABLE products COMMENT = '상품';
+
+-- sqltree 모니터(세션·트랜잭션·락)용
+GRANT PROCESS ON *.* TO 'shop'@'%';
