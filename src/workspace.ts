@@ -384,7 +384,7 @@ export function paintToolbar() {
   );
   const tb = (label: string | HTMLElement, title: string, fn: () => void, cls = "", disabled = false) =>
     h("button", { class: `tb-btn ${cls}`, title, onclick: fn, disabled }, label);
-  const runBtn = tb(h("span", null, icon("play"), "실행"), `현재 문장 실행 (${modKey}+Enter)`, () => run(t, "statement"), "primary", t.running);
+  const runBtn = tb(h("span", null, icon("play"), "실행"), `현재 문장 실행 (${modKey}+Enter)`, () => run(t, "statement"), "run", t.running);
   const scriptBtn = tb(h("span", null, icon("playAll"), "스크립트"), `전체 실행 (${modKey}+Shift+Enter / F5)`, () => run(t, "script"), "", t.running);
   const aiRunning = !!t.ai?.running;
   const stopBtn = tb(h("span", null, icon("stop"), "중지"), aiRunning ? "AI 실행 중지" : "실행 중지", () => cancel(t), "danger-text", !t.running && !aiRunning);

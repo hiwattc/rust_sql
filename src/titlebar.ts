@@ -68,7 +68,7 @@ export function initTitlebar(root: HTMLElement) {
   // Double-click on a drag region toggles maximize (handled by Tauri).
   const parts: (HTMLElement | null)[] = [
     isMac ? controls : null,
-    h("div", { class: "brand", "data-tauri-drag-region": "" }, h("span", { class: "brand-ic" }, icon("db")), h("b", null, "sqltree")),
+    h("div", { class: "brand", "data-tauri-drag-region": "" }, h("span", { class: "brand-ic" }, icon("logo")), h("b", null, "sqltree")),
     h(
       "div",
       { class: "tbar-menu" },

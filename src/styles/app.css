@@ -74,7 +74,7 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; }
 .traffic:hover .tl-min::after { content: "−"; }
 .traffic:hover .tl-max::after { content: "+"; }
 .brand { display: flex; align-items: center; gap: 6px; margin-right: 10px; font-size: 13px; letter-spacing: 0.2px; }
-.brand-ic { color: var(--accent); display: flex; }
+.brand-ic { display: flex; }
 .brand-ic svg { width: 16px; height: 16px; }
 .tbar-menu { display: flex; gap: 2px; }
 .tbar-btn {
@@ -226,6 +226,8 @@ body.tree-dragging .node:hover:not(.drop-on) { background: transparent; }
 .tb-btn:hover:not(:disabled) { background: var(--hover); }
 .tb-btn.primary { background: var(--accent); color: var(--accent-fg); font-weight: 600; }
 .tb-btn.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 85%, var(--fg)); }
+.tb-btn.run { background: var(--mint); color: var(--mint-fg); font-weight: 600; }
+.tb-btn.run:hover:not(:disabled) { background: color-mix(in srgb, var(--mint) 85%, var(--fg)); }
 .tb-btn.danger-text { color: var(--danger); }
 .tb-btn.commit { border-color: var(--warn); color: var(--warn); }
 .tb-btn.sm { height: 24px; padding: 0 8px; font-size: 12px; }
