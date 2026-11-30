@@ -3,7 +3,7 @@
 //! pending request fails and the app is told (`bridge-exit`), so the UI can mark its
 //! connections closed. The next request starts a fresh process.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -76,6 +76,14 @@ impl Bridge {
                 "java not found",
             )
         })?;
+        if let Some(v) = java_major(&java)
+            && v < 11
+        {
+            return Err(AppError::new(
+                format!("Java {v}은(는) 지원하지 않습니다 (11 이상 필요): {}. Java 11 이상을 설치하거나 설정 > 일반 > Java 경로를 지정하세요.", java.display()),
+                "java too old",
+            ));
+        }
         let jar = self.jar();
         if !jar.is_file() {
             return Err(AppError::new("JDBC 브리지 파일(jdbc-bridge.jar)이 없습니다. 앱을 다시 설치하세요.", jar.display()));
@@ -106,6 +114,23 @@ impl Bridge {
         let pending = self.pending.clone();
         let app = self.app.lock().unwrap().clone();
         let gen_now = self.generation.clone();
+        // The last lines the JVM wrote to stderr: why it died, when it does.
+        let tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
+        let err_task = stderr.map(|err| {
+            let tail = tail.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut lines = BufReader::new(err).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    tracing::info!(target: "bridge", "{line}");
+                    let mut t = tail.lock().unwrap();
+                    if t.len() == 30 {
+                        t.pop_front();
+                    }
+                    t.push_back(line);
+                }
+            })
+        });
+        let java_shown = java.display().to_string();
         tauri::async_runtime::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -127,22 +152,20 @@ impl Bridge {
             tracing::warn!("jdbc bridge stdout closed");
             // Only the current process clears the pending calls (a restart may have happened).
             if gen_now.load(Ordering::SeqCst) == generation {
+                if let Some(t) = err_task {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), t).await;
+                }
+                let lines: Vec<String> = tail.lock().unwrap().iter().cloned().collect();
+                let msg = exit_message(&lines, &java_shown);
+                tracing::warn!(%msg, "jdbc bridge exited");
                 for (_, tx) in pending.lock().unwrap().drain() {
-                    let _ = tx.send(Err("JDBC 브리지가 종료되었습니다. 다시 연결하세요.".into()));
+                    let _ = tx.send(Err(msg.clone()));
                 }
                 if let Some(app) = app {
                     let _ = app.emit("bridge-exit", ());
                 }
             }
         });
-        if let Some(err) = stderr {
-            tauri::async_runtime::spawn(async move {
-                let mut lines = BufReader::new(err).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    tracing::info!(target: "bridge", "{line}");
-                }
-            });
-        }
         Ok(Proc { stdin, child, generation })
     }
 
@@ -197,6 +220,44 @@ impl Bridge {
     }
 }
 
+/// What to tell the user when the bridge process ends: the JVM's own error, when it left one.
+fn exit_message(stderr: &[String], java: &str) -> String {
+    let all = stderr.join("\n");
+    let base = "JDBC 브리지가 종료되었습니다.";
+    if all.contains("UnsupportedClassVersionError") {
+        return format!("{base} Java 버전이 너무 낮습니다 (11 이상 필요, 사용한 Java: {java}). Java 11 이상을 설치하거나 설정 > 일반 > Java 경로를 지정하세요.");
+    }
+    if all.contains("Unable to access jarfile") || all.contains("Invalid or corrupt jarfile") {
+        return format!("{base} 브리지 파일(jdbc-bridge.jar)을 열지 못했습니다. 앱을 다시 설치하세요.");
+    }
+    if all.contains("OutOfMemoryError") || all.contains("Could not reserve enough space") {
+        return format!("{base} Java 메모리가 부족합니다 (사용한 Java: {java}). 64비트 Java 11 이상을 쓰세요.");
+    }
+    // The JVM's last words, minus the bridge's own log lines.
+    let reason = stderr.iter().rev().map(|l| l.trim()).find(|l| !l.is_empty() && !l.starts_with("[bridge]") && !l.starts_with("at "));
+    match reason {
+        Some(r) => format!("{base} 원인: {} (Java: {java}). 다시 연결하세요.", r.chars().take(300).collect::<String>()),
+        None => format!("{base} 다시 연결하세요."),
+    }
+}
+
+/// Major version of the Java runtime that `exe` belongs to, from the `release` file of its
+/// home (`<home>/bin/java` → `<home>/release`). Links (Windows `javapath`, /usr/bin) are followed.
+pub fn java_major(exe: &Path) -> Option<u32> {
+    let real = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let home = real.parent()?.parent()?;
+    let text = std::fs::read_to_string(home.join("release")).ok()?;
+    let line = text.lines().find_map(|l| l.strip_prefix("JAVA_VERSION="))?;
+    parse_major(line.trim().trim_matches('"'))
+}
+
+/// "1.8.0_401" → 8, "17.0.2" → 17, "21" → 21.
+fn parse_major(v: &str) -> Option<u32> {
+    let mut parts = v.split(|c: char| !c.is_ascii_digit());
+    let first: u32 = parts.next()?.parse().ok()?;
+    if first == 1 { parts.next()?.parse().ok() } else { Some(first) }
+}
+
 fn exe(dir: &Path) -> PathBuf {
     dir.join(if cfg!(windows) { "java.exe" } else { "java" })
 }
@@ -248,6 +309,9 @@ pub fn find_java(configured: &str) -> Option<PathBuf> {
             r"C:\Program Files\Zulu",
             r"C:\Program Files\Amazon Corretto",
             r"C:\Program Files\BellSoft",
+            r"C:\Program Files\Semeru",
+            r"C:\Program Files\RedHat",
+            r"C:\Program Files (x86)\Java",
         ] {
             if let Ok(rd) = std::fs::read_dir(base) {
                 let mut v: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| exe(&e.path().join("bin")))).collect();
@@ -263,8 +327,75 @@ pub fn find_java(configured: &str) -> Option<PathBuf> {
     }
     // /usr/bin/java on macOS is a stub that fails without a registered JDK: the checks above
     // come first, and it is only used when it reports a version.
-    candidates.into_iter().find(|c| {
-        c.is_file()
-            && (!cfg!(target_os = "macos") || c != Path::new("/usr/bin/java") || std::process::Command::new(c).arg("-version").output().is_ok_and(|o| o.status.success()))
-    })
+    let found: Vec<PathBuf> = candidates
+        .into_iter()
+        .filter(|c| {
+            c.is_file()
+                && (!cfg!(target_os = "macos") || c != Path::new("/usr/bin/java") || std::process::Command::new(c).arg("-version").output().is_ok_and(|o| o.status.success()))
+        })
+        .collect();
+    pick_java(found.into_iter().map(|c| {
+        let v = java_major(&c);
+        (c, v)
+    }))
+}
+
+/// In search order: the first Java 11+, else the first of unknown version (it may still be
+/// new enough), else the first found (start() then explains it is too old).
+fn pick_java(found: impl IntoIterator<Item = (PathBuf, Option<u32>)>) -> Option<PathBuf> {
+    let found: Vec<_> = found.into_iter().collect();
+    found
+        .iter()
+        .find(|(_, v)| v.is_some_and(|v| v >= 11))
+        .or_else(|| found.iter().find(|(_, v)| v.is_none()))
+        .or(found.first())
+        .map(|(c, _)| c.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn java_versions() {
+        assert_eq!(parse_major("1.8.0_401"), Some(8));
+        assert_eq!(parse_major("17.0.2"), Some(17));
+        assert_eq!(parse_major("21"), Some(21));
+        assert_eq!(parse_major("11.0.24+8"), Some(11));
+        assert_eq!(parse_major(""), None);
+    }
+
+    #[test]
+    fn prefers_java_11_or_newer() {
+        let p = |s: &str| PathBuf::from(s);
+        // C:\Program Files\Java sorted newest name first: jre1.8 comes before jdk-17.
+        let got = pick_java([(p("jre1.8/bin/java"), Some(8)), (p("javapath/java"), None), (p("jdk-17/bin/java"), Some(17))]);
+        assert_eq!(got, Some(p("jdk-17/bin/java")));
+        assert_eq!(pick_java([(p("jre1.8"), Some(8)), (p("javapath"), None)]), Some(p("javapath")));
+        assert_eq!(pick_java([(p("jre1.8"), Some(8))]), Some(p("jre1.8")));
+        assert_eq!(pick_java([]), None);
+    }
+
+    #[test]
+    fn java_home_release_file() {
+        let d = std::env::temp_dir().join(format!("sqltree-jre-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("bin")).unwrap();
+        std::fs::write(d.join("release"), "IMPLEMENTOR=\"x\"\nJAVA_VERSION=\"1.8.0_401\"\n").unwrap();
+        std::fs::write(d.join("bin").join("java"), "").unwrap();
+        assert_eq!(java_major(&d.join("bin").join("java")), Some(8));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn exit_reasons() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let old = s(&[
+            "Error: LinkageError occurred while loading main class sqltree.bridge.Main",
+            "\tjava.lang.UnsupportedClassVersionError: sqltree/bridge/Main has been compiled by a more recent version of the Java Runtime (class file version 55.0), this version of the Java Runtime only recognizes class file versions up to 52.0",
+        ]);
+        assert!(exit_message(&old, "C:\\java.exe").contains("11 이상 필요"));
+        let other = s(&["[bridge] sqltree bridge started (java 17)", "Error occurred during initialization of VM", "Too small maximum heap"]);
+        assert!(exit_message(&other, "j").contains("원인: Too small maximum heap"));
+        assert_eq!(exit_message(&[], "j"), "JDBC 브리지가 종료되었습니다. 다시 연결하세요.");
+    }
 }
