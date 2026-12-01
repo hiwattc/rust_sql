@@ -4078,7 +4078,7 @@ dependencies = [
 
 [[package]]
 name = "sqltree"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "aes 0.8.4",
  "bytes",

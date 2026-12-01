@@ -50,10 +50,11 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
-            let dir = app.path().app_config_dir()?;
+            let dir = bridge::plain_path(&app.path().app_config_dir()?);
             std::fs::create_dir_all(&dir)?;
             tracing::info!(dir = %dir.display(), "config directory");
-            let resources = app.path().resource_dir().ok();
+            // Windows gives `\\?\C:\...` paths, which Java cannot open: plain form for everything passed to it.
+            let resources = app.path().resource_dir().ok().map(|p| bridge::plain_path(&p));
             // A JRE bundled next to the app (resources/jre) is preferred when no path is set.
             if let Some(r) = &resources {
                 let jre = r.join("jre");

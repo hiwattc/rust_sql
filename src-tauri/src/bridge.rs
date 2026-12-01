@@ -84,7 +84,7 @@ impl Bridge {
                 "java too old",
             ));
         }
-        let jar = self.jar();
+        let jar = plain_path(&self.jar());
         if !jar.is_file() {
             return Err(AppError::new("JDBC 브리지 파일(jdbc-bridge.jar)이 없습니다. 앱을 다시 설치하세요.", jar.display()));
         }
@@ -258,6 +258,19 @@ fn parse_major(v: &str) -> Option<u32> {
     if first == 1 { parts.next()?.parse().ok() } else { Some(first) }
 }
 
+/// `\\?\C:\x` → `C:\x`, `\\?\UNC\srv\share` → `\\srv\share`. Tauri's Windows paths carry
+/// the verbatim prefix, and Java fails to open a jar given that way. Other paths are unchanged.
+pub fn plain_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p.to_path_buf(),
+    }
+}
+
 fn exe(dir: &Path) -> PathBuf {
     dir.join(if cfg!(windows) { "java.exe" } else { "java" })
 }
@@ -355,6 +368,15 @@ fn pick_java(found: impl IntoIterator<Item = (PathBuf, Option<u32>)>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbatim_prefix_removed() {
+        let f = |s: &str| plain_path(Path::new(s)).to_string_lossy().into_owned();
+        assert_eq!(f(r"\\?\C:\Users\a\AppData\Local\sqltree\bridge\jdbc-bridge.jar"), r"C:\Users\a\AppData\Local\sqltree\bridge\jdbc-bridge.jar");
+        assert_eq!(f(r"\\?\UNC\srv\share\x.jar"), r"\\srv\share\x.jar");
+        assert_eq!(f(r"\\?\Volume{abc}\x"), r"\\?\Volume{abc}\x");
+        assert_eq!(f("/Applications/sqltree.app/Contents/Resources"), "/Applications/sqltree.app/Contents/Resources");
+    }
 
     #[test]
     fn java_versions() {

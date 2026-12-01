@@ -1,6 +1,6 @@
 [package]
 name = "sqltree"
-version = "0.3.2"
+version = "0.3.3"
 description = "JDBC-based SQL query tool with a danger guard and an MCP server for Claude Code"
 edition = "2024"
 
