@@ -41,7 +41,8 @@ export async function reloadConns() {
 
 export async function reloadOpen() {
   const list = await api.connOpenList();
-  state.open = new Map(list.filter((o) => !o.key.startsWith("mcp:")).map((o) => [o.key, o]));
+  // The user's own connections only (not the agent's mcp:, monitor's mon:, reports' rpt:).
+  state.open = new Map(list.filter((o) => !o.key.includes(":")).map((o) => [o.key, o]));
   emit("open");
 }
 

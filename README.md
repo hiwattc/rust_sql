@@ -20,6 +20,11 @@ JDBC 기반 데스크톱 SQL 쿼리 툴 (Windows / macOS). DBeaver처럼 JDBC �
 | 결과 | 가상 스크롤 그리드(대용량), 스크롤 시 다음 페이지 자동 로드, 정렬·결과 내 검색, 셀/범위 복사(TSV), INSERT 문·IN 목록 복사, 값 보기(JSON 정리), CSV 내보내기 |
 | 실행 계획·튜닝 | `Ctrl/⌘+E` 예상 실행 계획(실행하지 않음, 변경 문장도), `Ctrl/⌘+Shift+E` 실측(SELECT를 실제 실행해 단계별 행 수·시간, Oracle/Tibero 제외). 트리/원본 텍스트 보기, 자동 튜닝 진단(전체 스캔·인덱스 제안·filesort/임시 테이블·디스크 정렬·Key Lookup·암묵적 형 변환·통계 불일치·N 접두사·LIKE '%…'·함수 적용 컬럼·큰 OFFSET 등), 제안 SQL 편집기에 넣기, 'AI에게 묻기'(SQL+계획+진단을 Claude Code용 질문으로 복사), MCP `explain_query` |
 | DB 모니터 | 상단 **모니터** 또는 연결 우클릭 > 모니터: 세션(실행 중/유휴, 대기 이벤트, 막고 있는 세션) · 열린 트랜잭션(경과 시간) · 락 대기(누가 누구를 막는지) · 보유 락. 2~30초 자동 새로고침, 검색, 오래된 트랜잭션·막는 세션 강조, 세션 종료 / 쿼리 취소(확인 필수, 운영은 연결 이름 입력, 읽기 전용 연결은 차단). 별도 모니터 연결로 조회해 편집기 세션과 무관. DB 부담을 줄이려고 보유 락은 그 탭을 볼 때만 조회하고, PostgreSQL은 락을 기다리는 세션에만 차단 세션을 계산하며, MySQL 8은 전역 락을 잡지 않는 `performance_schema.processlist`를 씁니다. 권한이 없으면 필요한 GRANT를 안내. MCP `db_monitor`(조회만) |
+| 리포트 | 상단 **리포트**: 조회 변수(텍스트·숫자·날짜·선택·다중 선택, 날짜 기본값 today/month_start…, 선택 목록은 직접 입력 또는 SQL) + 데이터셋(조회 SQL, `:변수`는 JDBC 바인드, 값이 없으면 빠지는 `[[ … ]]` 조건) + Jinja2 HTML 템플릿 + CSS로 HTML5 보고서. 차트(막대·가로 막대·누적·선·영역·원·도넛)와 표(정렬·그룹 소계·합계·페이지)는 `data-chart` / `data-table` 속성으로, 기본 스타일·A4 인쇄 레이아웃 포함. 보기(변수 입력 → 조회) / 편집(템플릿·데이터셋·조회 변수·CSS 옆에 실시간 미리보기). 폴더로 여러 리포트 관리, 저장마다 이전 버전 보관(최근 20개, 되돌리기), 삭제한 리포트 되살리기, 리포트 파일 가져오기/내보내기(비밀번호 없음). 내보내기: 브라우저에서 열기(인쇄·PDF), HTML 파일(혼자 열림), 엑셀(데이터셋별 시트), CSV. 데이터셋은 조회 문장만 실행되고, 보고서는 격리된 iframe에서 런타임 스크립트만 실행(템플릿 속 스크립트·외부 리소스 차단). MCP로 SQL 작성부터 화면 디자인까지 (`report_guide` 등) |
+| 리포트 상호작용 | 스크립트 없이 속성으로: 필터 칩·드롭다운·검색(`data-chips`/`data-filter`/`data-search`), 차트·표 클릭 드릴다운(`data-drill`), 교차 필터, 화면 집계(`data-agg`), 필터 반영 숫자(`data-value`), 탭(`data-tabs`), 범례 토글. 한 번 조회한 데이터셋은 같은 조건이면 재사용(새로 조회 옵션, 데이터셋별 캐시 안 함) |
+| 아티팩트 | 상단 **아티팩트**: HTML 하나로 된 게임·도구·데모를 저장하고 실행. 실행 / 나란히(소스+웹뷰, 자동 실행) / 소스 보기, 이력, HTML 가져오기·내보내기, 브라우저에서 열기. 격리된 iframe(앱 접근 없음, 외부 네트워크 차단)에서 실행 |
+| 트리 정리 | 리포트·아티팩트: 하위 폴더(빈 폴더 포함), 끌어다 놓아 폴더 이동·순서 변경, 폴더 이름 바꾸기·삭제(안의 항목은 한 단계 위로) |
+| 샘플 | 첫 실행 때 샘플 리포트 3개(주문 분석 대시보드, 통합 계정 조회, 인터랙티브 주문 탐색기)와 게임 2개(스택폴, 미니 서킷) 설치. 지운 샘플은 다시 생기지 않고 메뉴 > 샘플 다시 설치로 복구 |
 | 트랜잭션 | Auto-commit 전환, 커밋/롤백, 미확정 변경 표시 |
 | 기록 | 실행한 SQL 기록(`history.jsonl`, 최근 5,000개), 연결별 보기(건수 표시, 연결 우클릭 > 쿼리 기록), 편집기/AI 구분 필터, 검색, 연결별·전체 지우기, 더블클릭으로 편집기에 넣기 |
 
@@ -56,6 +61,12 @@ JDBC 기반 데스크톱 SQL 쿼리 툴 (Windows / macOS). DBeaver처럼 JDBC �
 | `open_in_editor` | 작성한 SQL을 새 편집기 탭에 넣음 (사용자가 검토 후 실행) |
 | `get_editor` / `get_result` | 사용자가 보고 있는 SQL·결과 그리드를 읽음 ("이 쿼리 튜닝해줘", "이 결과 분석해줘") |
 | `query_history` | 최근 실행 기록 |
+| `report_guide` | 리포트 작성 가이드 (조회 변수·데이터셋·템플릿 문법·차트/표 컴포넌트·CSS 클래스) |
+| `list_reports` / `get_report` | 리포트 목록, 정의 전체 |
+| `save_report` | 리포트 만들기·고치기 (보낸 항목만). 템플릿 문법·조회 문장만인지·변수 정의를 검사하고 이전 버전을 이력에 남김 |
+| `test_dataset` | 데이터셋 SQL을 변수 값으로 실행해 바인드·컬럼·샘플 행 확인 (조회만) |
+| `render_report` | 실행·렌더링해 템플릿 오류(행 번호)·경고(없는 데이터셋·컬럼)·데이터셋별 행 수 확인 |
+| `open_report` | 앱의 리포트 화면에 띄움 (변수 값 지정 가능) |
 
 보안: 127.0.0.1에서만 열리고, 모든 요청에 Bearer 토큰(256비트, 설정 폴더 `mcp-token`, 소유자만 읽기)이 필요하며 브라우저 Origin은 거부합니다.
 AI는 사용자의 편집기 트랜잭션과 분리된 자기 연결(auto-commit)을 씁니다. 상단 **MCP** 버튼에서 AI 활동 기록을 볼 수 있습니다.
@@ -71,12 +82,16 @@ src-tauri/src/
   guard.rs                  SQL 분리 + 위험도 분류 + 확인 정책 (단위 테스트)
   db.rs                     연결·실행·메타데이터·DDL (UI와 MCP 공용)
   mcp.rs                    MCP 서버 (rmcp, Streamable HTTP)
+  artifact.rs / tree.rs     아티팩트 저장·이력, 리포트·아티팩트 폴더 트리(_tree.meta)
+  samples.rs                배포에 포함된 샘플(samples/app) 첫 실행 설치
+  report.rs                 리포트: 저장·이력, :변수 바인딩·[[ ]] 조건, 데이터셋 실행, minijinja 렌더링, 엑셀 (report_guide.md: AI용 가이드)
   commands.rs / store.rs / secrets.rs / history.rs
-src/                        프론트엔드 (workspace, sidebar, grid, editor, dialogs, panels, mcpui, themes)
+src/                        프론트엔드 (workspace, sidebar, grid, editor, dialogs, panels, mcpui, themes, reports)
+  report/                   리포트 페이지: runtime.js(차트·표, iframe 안), base.css(기본·인쇄 스타일), doc.ts(페이지 조립·CSP)
 ```
 
 설정 폴더: macOS `~/Library/Application Support/com.sqltree.app`, Windows `%APPDATA%\com.sqltree.app`
-(`connections.json`, `settings.json`, `history.jsonl`, `mcp-token`, `drivers/<종류>/*.jar`)
+(`connections.json`, `settings.json`, `history.jsonl`, `mcp-token`, `drivers/<종류>/*.jar`, `reports/<id>.json` + `reports/.history/`, `artifacts/<id>.json`, `samples.json`)
 
 ## 요구 사항
 

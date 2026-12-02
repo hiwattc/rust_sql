@@ -520,3 +520,260 @@ pub fn file_read(path: String) -> Result<String, AppError> {
     let b = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b);
     Ok(String::from_utf8_lossy(b).into_owned())
 }
+
+// ---- reports ----
+
+use crate::report::{self, Report, ReportStore};
+
+fn conn_lookup(store: &Store) -> impl Fn(&str) -> Result<ConnConfig, String> + '_ {
+    move |id: &str| {
+        if id.is_empty() {
+            return Err("연결이 지정되지 않았습니다. 리포트(또는 데이터셋)의 연결을 고르세요.".into());
+        }
+        store.connection(id).ok_or_else(|| format!("연결 '{id}'을(를) 찾을 수 없습니다."))
+    }
+}
+
+#[tauri::command]
+pub fn report_list(reports: State<'_, ReportStore>) -> Vec<report::Summary> {
+    reports.list()
+}
+
+#[tauri::command]
+pub fn report_get(reports: State<'_, ReportStore>, id: String) -> Result<Report, AppError> {
+    reports.get(&id)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Saved {
+    report: Report,
+    /// Problems found without running (template syntax, undefined parameters).
+    warnings: Vec<String>,
+}
+
+#[tauri::command]
+pub fn report_save(app: AppHandle, store: State<'_, Store>, reports: State<'_, ReportStore>, report: Report) -> Result<Saved, AppError> {
+    let r = reports.save(report, "ui")?;
+    let warnings = report::lint(&r, |id| store.connection(id).map(|c| crate::db::dialect(&c)).unwrap_or(guard::Dialect::Generic));
+    let _ = app.emit("report-changed", json!({ "id": r.id, "by": "ui" }));
+    Ok(Saved { report: r, warnings })
+}
+
+#[tauri::command]
+pub fn report_delete(app: AppHandle, reports: State<'_, ReportStore>, id: String) -> Result<(), AppError> {
+    reports.delete(&id)?;
+    let _ = app.emit("report-changed", json!({ "id": id, "by": "ui", "deleted": true }));
+    Ok(())
+}
+
+#[tauri::command]
+pub fn report_versions(reports: State<'_, ReportStore>, id: String) -> Result<Vec<report::Version>, AppError> {
+    reports.versions(&id)
+}
+
+#[tauri::command]
+pub fn report_version(reports: State<'_, ReportStore>, id: String, ts: i64) -> Result<Report, AppError> {
+    reports.version(&id, ts)
+}
+
+#[tauri::command]
+pub fn report_deleted(reports: State<'_, ReportStore>) -> Vec<report::Version> {
+    reports.deleted()
+}
+
+/// Runs `report` as given (the editor's copy, saved or not) with `values`; `only`: those datasets.
+#[tauri::command]
+pub async fn report_run(
+    store: State<'_, Store>,
+    db: State<'_, Db>,
+    report: Report,
+    values: serde_json::Map<String, Value>,
+    only: Option<Vec<String>>,
+    max_rows: Option<u32>,
+    fresh: Option<bool>,
+) -> Result<report::RunOutput, AppError> {
+    let st = store.settings();
+    Ok(report::run(&db, &st, &report, &values, only.as_deref(), max_rows, "report", fresh.unwrap_or(false), conn_lookup(&store)).await)
+}
+
+/// Forgets the cached dataset results; returns how many there were.
+#[tauri::command]
+pub fn report_cache_clear() -> usize {
+    let n = report::cache_size().0;
+    report::cache_clear();
+    n
+}
+
+/// Renders again with the datasets the window already has (no queries).
+#[tauri::command]
+pub fn report_render(report: Report, datasets: Vec<report::DatasetResult>, values: serde_json::Map<String, Value>) -> report::RunOutput {
+    let mut out = report::rerender(&report, &datasets, &values);
+    out.datasets = datasets;
+    out
+}
+
+#[tauri::command]
+pub async fn report_options(
+    store: State<'_, Store>,
+    db: State<'_, Db>,
+    report: Report,
+) -> Result<std::collections::BTreeMap<String, Result<Vec<report::ParamOption>, String>>, AppError> {
+    let cfg = conn_lookup(&store)(&report.conn_id).map_err(|e| AppError::new(e.clone(), e))?;
+    Ok(report::param_options(&db, &cfg, &store.settings(), &report.params, "report").await)
+}
+
+#[tauri::command]
+pub fn report_xlsx(path: String, sheets: Vec<report::Sheet>) -> Result<(), AppError> {
+    report::write_xlsx(std::path::Path::new(&path), &sheets)
+}
+
+/// Writes the page to `<config>/reports/out/` and opens it in the default browser (print / PDF).
+#[tauri::command]
+pub fn report_open_browser(reports: State<'_, ReportStore>, html: String, name: String) -> Result<String, AppError> {
+    let dir = reports.dir().join("out");
+    std::fs::create_dir_all(&dir).map_err(|e| AppError::new("임시 폴더를 만들지 못했습니다.", e))?;
+    let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(60).collect();
+    let path = dir.join(format!("{}-{}.html", if safe.is_empty() { "report".into() } else { safe }, crate::history::now_ms()));
+    std::fs::write(&path, html).map_err(|e| AppError::new("파일을 저장하지 못했습니다.", e))?;
+    // Old pages are cleaned up (keep the last 20).
+    let mut old: Vec<PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().filter_map(|e| e.ok().map(|e| e.path())).collect();
+    old.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    while old.len() > 20 {
+        let _ = std::fs::remove_file(old.remove(0));
+    }
+    report::open_external(&path)?;
+    Ok(path.display().to_string())
+}
+
+// ---- artifacts ----
+
+use crate::artifact::{self, Artifact, ArtifactStore};
+
+#[tauri::command]
+pub fn artifact_list(artifacts: State<'_, ArtifactStore>) -> Vec<artifact::Summary> {
+    artifacts.list()
+}
+
+#[tauri::command]
+pub fn artifact_get(artifacts: State<'_, ArtifactStore>, id: String) -> Result<Artifact, AppError> {
+    artifacts.get(&id)
+}
+
+#[tauri::command]
+pub fn artifact_save(app: AppHandle, artifacts: State<'_, ArtifactStore>, artifact: Artifact, by: Option<String>) -> Result<Artifact, AppError> {
+    let by = match by.as_deref() {
+        Some("import") => "import",
+        _ => "ui",
+    };
+    let a = artifacts.save(artifact, by)?;
+    let _ = app.emit("artifact-changed", json!({ "id": a.id, "by": by }));
+    Ok(a)
+}
+
+#[tauri::command]
+pub fn artifact_delete(app: AppHandle, artifacts: State<'_, ArtifactStore>, id: String) -> Result<(), AppError> {
+    artifacts.delete(&id)?;
+    let _ = app.emit("artifact-changed", json!({ "id": id, "by": "ui", "deleted": true }));
+    Ok(())
+}
+
+#[tauri::command]
+pub fn artifact_versions(artifacts: State<'_, ArtifactStore>, id: String) -> Result<Vec<artifact::Version>, AppError> {
+    artifacts.versions(&id)
+}
+
+#[tauri::command]
+pub fn artifact_version(artifacts: State<'_, ArtifactStore>, id: String, ts: i64) -> Result<Artifact, AppError> {
+    artifacts.version(&id, ts)
+}
+
+#[tauri::command]
+pub fn artifact_deleted(artifacts: State<'_, ArtifactStore>) -> Vec<artifact::Version> {
+    artifacts.deleted()
+}
+
+// ---- report / artifact folder trees ----
+
+fn tree_store<'a>(kind: &str, reports: &'a ReportStore, artifacts: &'a ArtifactStore) -> Result<&'a dyn crate::tree::FolderItems, AppError> {
+    match kind {
+        "report" => Ok(reports),
+        "artifact" => Ok(artifacts),
+        _ => Err(AppError::new("알 수 없는 트리입니다.", kind.to_string())),
+    }
+}
+
+fn tree_changed(app: &AppHandle, kind: &str) {
+    let _ = app.emit(if kind == "report" { "report-changed" } else { "artifact-changed" }, json!({ "id": "", "by": "ui", "tree": true }));
+}
+
+#[tauri::command]
+pub fn tree_get(reports: State<'_, ReportStore>, artifacts: State<'_, ArtifactStore>, kind: String) -> Result<crate::tree::TreeMeta, AppError> {
+    Ok(crate::tree::get(tree_store(&kind, &reports, &artifacts)?))
+}
+
+#[tauri::command]
+pub fn tree_folder_create(app: AppHandle, reports: State<'_, ReportStore>, artifacts: State<'_, ArtifactStore>, kind: String, path: String) -> Result<String, AppError> {
+    let r = crate::tree::create_folder(tree_store(&kind, &reports, &artifacts)?, &path)?;
+    tree_changed(&app, &kind);
+    Ok(r)
+}
+
+#[tauri::command]
+pub fn tree_folder_rename(app: AppHandle, reports: State<'_, ReportStore>, artifacts: State<'_, ArtifactStore>, kind: String, path: String, name: String) -> Result<String, AppError> {
+    let r = crate::tree::rename_folder(tree_store(&kind, &reports, &artifacts)?, &path, &name)?;
+    tree_changed(&app, &kind);
+    Ok(r)
+}
+
+#[tauri::command]
+pub fn tree_folder_delete(app: AppHandle, reports: State<'_, ReportStore>, artifacts: State<'_, ArtifactStore>, kind: String, path: String) -> Result<(), AppError> {
+    crate::tree::delete_folder(tree_store(&kind, &reports, &artifacts)?, &path)?;
+    tree_changed(&app, &kind);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn tree_move_items(
+    app: AppHandle,
+    reports: State<'_, ReportStore>,
+    artifacts: State<'_, ArtifactStore>,
+    kind: String,
+    ids: Vec<String>,
+    folder: String,
+    before: Option<String>,
+) -> Result<(), AppError> {
+    crate::tree::move_items(tree_store(&kind, &reports, &artifacts)?, &ids, &folder, before.as_deref())?;
+    tree_changed(&app, &kind);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn tree_move_folder(
+    app: AppHandle,
+    reports: State<'_, ReportStore>,
+    artifacts: State<'_, ArtifactStore>,
+    kind: String,
+    path: String,
+    parent: String,
+    before: Option<String>,
+) -> Result<String, AppError> {
+    let r = crate::tree::move_folder(tree_store(&kind, &reports, &artifacts)?, &path, &parent, before.as_deref())?;
+    tree_changed(&app, &kind);
+    Ok(r)
+}
+
+/// Puts back the bundled samples that are missing (deleted ones too).
+#[tauri::command]
+pub fn samples_install(
+    app: AppHandle,
+    dir: State<'_, crate::SamplesDir>,
+    store: State<'_, Store>,
+    reports: State<'_, ReportStore>,
+    artifacts: State<'_, ArtifactStore>,
+) -> crate::samples::Outcome {
+    let o = crate::samples::install(&dir.0, store.dir(), &store, &reports, &artifacts, true);
+    tree_changed(&app, "report");
+    tree_changed(&app, "artifact");
+    o
+}

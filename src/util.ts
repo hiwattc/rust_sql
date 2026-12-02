@@ -158,6 +158,12 @@ export function fmtMs(ms: number) {
   return `${Math.floor(ms / 60000)}m ${Math.round((ms % 60000) / 1000)}s`;
 }
 
+/** " (DB 실행 12ms · 행 읽기 1.20s)" from [label, ms] pairs; empty when there is nothing to show. */
+export function fmtPhases(parts: [string, number][]) {
+  const shown = parts.filter(([, ms]) => ms >= 0);
+  return shown.length ? ` (${shown.map(([l, ms]) => `${l} ${fmtMs(Math.round(ms))}`).join(" · ")})` : "";
+}
+
 export function fmtTime(ts: number) {
   const d = new Date(ts);
   const p = (n: number) => String(n).padStart(2, "0");
@@ -169,13 +175,25 @@ export function dragSplit(handle: HTMLElement, dir: "x" | "y", onMove: (delta: n
   handle.addEventListener("mousedown", (e) => {
     e.preventDefault();
     let last = dir === "x" ? e.clientX : e.clientY;
+    // While dragging, iframes (report preview) must not swallow the mouse (body.resizing-* CSS).
     document.body.classList.add(dir === "x" ? "resizing-x" : "resizing-y");
+    // Moves are applied once per frame: layout (e.g. a report page) is redone at most that often.
+    let pending = 0;
+    let frame = 0;
+    const flush = () => {
+      frame = 0;
+      if (pending) onMove(pending);
+      pending = 0;
+    };
     const move = (ev: MouseEvent) => {
       const cur = dir === "x" ? ev.clientX : ev.clientY;
-      onMove(cur - last);
+      pending += cur - last;
       last = cur;
+      if (!frame) frame = requestAnimationFrame(flush);
     };
     const up = () => {
+      if (frame) cancelAnimationFrame(frame);
+      flush();
       document.removeEventListener("mousemove", move);
       document.removeEventListener("mouseup", up);
       document.body.classList.remove("resizing-x", "resizing-y");
@@ -189,6 +207,10 @@ export function dragSplit(handle: HTMLElement, dir: "x" | "y", onMove: (delta: n
 export const icons = {
   /** App logo (white "쿼" on mint), same strokes as src-tauri/icons. */
   logo: `<svg viewBox="100 100 824 824" width="16" height="16"><rect x="100" y="100" width="824" height="824" rx="185" fill="var(--logo)"/><path d="M250 240H600V455M250 355H600M235 605H605M420 605V790M780 215V810M705 555H780" fill="none" stroke="var(--logo-fg)" stroke-width="82" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  report: `<svg viewBox="0 0 16 16" width="14" height="14"><rect x="2.5" y="1.5" width="11" height="13" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M5 11.5v-2M8 11.5v-4.5M11 11.5v-3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M5 4.5h6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>`,
+  artifact: `<svg viewBox="0 0 16 16" width="14" height="14"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M1.5 5.5h13" stroke="currentColor" stroke-width="1.2"/><path d="M6.5 7.8 4.6 9.6l1.9 1.8M9.5 7.8l1.9 1.8-1.9 1.8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  more: `<svg viewBox="0 0 16 16" width="14" height="14"><circle cx="3.5" cy="8" r="1.3" fill="currentColor"/><circle cx="8" cy="8" r="1.3" fill="currentColor"/><circle cx="12.5" cy="8" r="1.3" fill="currentColor"/></svg>`,
+  trash: `<svg viewBox="0 0 16 16" width="14" height="14"><path d="M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.6 6.5v5M9.4 6.5v5" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   db: `<svg viewBox="0 0 16 16" width="14" height="14"><ellipse cx="8" cy="3.5" rx="5.5" ry="2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M2.5 3.5v9c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2v-9M2.5 8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>`,
   table: `<svg viewBox="0 0 16 16" width="14" height="14"><rect x="2" y="3" width="12" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M2 6.5h12M6 6.5V13" stroke="currentColor" stroke-width="1.3"/></svg>`,
   view: `<svg viewBox="0 0 16 16" width="14" height="14"><path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="2" fill="currentColor"/></svg>`,

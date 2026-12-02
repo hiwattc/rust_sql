@@ -1,0 +1,49 @@
+{
+ "id": "sample-order-explorer",
+ "name": "인터랙티브 주문 탐색기",
+ "folder": "샘플",
+ "description": "필터 칩·드롭다운·검색, 차트 클릭 드릴다운, 교차 필터, 탭, 범례 토글 예시 (big_orders를 일자×분류×상태로 집계해 화면에서 다시 집계) · 샘플 DB(samples/setup.sh)의 PostgreSQL shop 기준",
+ "connId": "",
+ "params": [
+  {
+   "name": "시작일",
+   "label": "시작일",
+   "kind": "date",
+   "default": "2024-01-01",
+   "required": true,
+   "options": [],
+   "optionsSql": "",
+   "placeholder": ""
+  },
+  {
+   "name": "끝일",
+   "label": "끝일",
+   "kind": "date",
+   "default": "2024-12-31",
+   "required": true,
+   "options": [],
+   "optionsSql": "",
+   "placeholder": ""
+  }
+ ],
+ "datasets": [
+  {
+   "name": "일별",
+   "connId": "",
+   "sql": "SELECT created_at::date AS 일자,\n  to_char(created_at, 'YYYY-MM') AS 월,\n  (ARRAY['월','화','수','목','금','토','일'])[EXTRACT(ISODOW FROM created_at)::int] AS 요일,\n  category AS 분류,\n  CASE status WHEN 'NEW' THEN '신규' WHEN 'PAID' THEN '결제' WHEN 'SHIPPED' THEN '배송' ELSE '취소' END AS 상태,\n  COUNT(*) AS 건수,\n  SUM(amount) AS 금액,\n  SUM(qty) AS 수량\nFROM big_orders\nWHERE created_at >= :시작일 AND created_at < CAST(:끝일 AS date) + 1\nGROUP BY 1, 2, 3, 4, 5\nORDER BY 1, 4, 5",
+   "maxRows": 20000,
+   "noCache": false
+  },
+  {
+   "name": "고객분류",
+   "connId": "",
+   "sql": "WITH top AS (\n  SELECT customer FROM big_orders WHERE created_at >= :시작일 AND created_at < CAST(:끝일 AS date) + 1\n  GROUP BY customer ORDER BY SUM(amount) DESC LIMIT 300\n)\nSELECT b.customer AS 고객, b.category AS 분류, COUNT(*) AS 건수, SUM(b.amount) AS 금액\nFROM big_orders b JOIN top t ON t.customer = b.customer\nWHERE b.created_at >= :시작일 AND b.created_at < CAST(:끝일 AS date) + 1\nGROUP BY 1, 2\nORDER BY 4 DESC",
+   "maxRows": 5000,
+   "noCache": false
+  }
+ ],
+ "template": "<header class=\"top\">\n  <div>\n    <div class=\"eyebrow\">INTERACTIVE</div>\n    <h1>{{ report.name }}</h1>\n    <p class=\"muted\">{{ params.시작일 | date('YYYY.MM.DD') }} ~ {{ params.끝일 | date('YYYY.MM.DD') }} · {{ 일별.count | number }}개 집계 행을 화면에서 바로 걸러 보고 다시 집계합니다</p>\n  </div>\n</header>\n\n<section class=\"filters\">\n  <div class=\"f-row\">\n    <span class=\"f-label\">분류</span>\n    <div data-chips=\"분류\" data-ds=\"일별\"></div>\n  </div>\n  <div class=\"f-row\">\n    <span class=\"f-label\">상태</span>\n    <div data-chips=\"상태\" data-ds=\"일별\"></div>\n    <span class=\"f-label gap\">월</span>\n    <select data-filter=\"월\" data-ds=\"일별\"></select>\n    <span class=\"f-label gap\">요일</span>\n    <select data-filter=\"요일\" data-ds=\"일별\" data-all=\"(모든 요일)\"></select>\n  </div>\n  <div class=\"f-row\">\n    <span class=\"f-label\">적용 중</span>\n    <div data-active-filters></div>\n  </div>\n</section>\n\n<div class=\"kpis\">\n  <div class=\"kpi\"><span>금액</span><b data-value=\"sum\" data-ds=\"일별\" data-col=\"금액\"></b>\n    <small>전체 <span data-value=\"sum\" data-ds=\"일별\" data-col=\"금액\" data-nofilter data-format=\"compact\"></span></small></div>\n  <div class=\"kpi\"><span>주문 건수</span><b data-value=\"sum\" data-ds=\"일별\" data-col=\"건수\"></b>\n    <small>전체 <span data-value=\"sum\" data-ds=\"일별\" data-col=\"건수\" data-nofilter data-format=\"compact\"></span></small></div>\n  <div class=\"kpi\"><span>판매 수량</span><b data-value=\"sum\" data-ds=\"일별\" data-col=\"수량\"></b>\n    <small>전체 <span data-value=\"sum\" data-ds=\"일별\" data-col=\"수량\" data-nofilter data-format=\"compact\"></span></small></div>\n  <div class=\"kpi\"><span>주문이 있었던 날</span><b data-value=\"distinct\" data-ds=\"일별\" data-col=\"일자\"></b><small>일</small></div>\n</div>\n\n<div data-tabs>\n  <section data-tab=\"추이\">\n    <p class=\"muted how\">점이나 막대를 누르면 그 월·요일로 걸러집니다. 범례를 누르면 그 계열을 숨깁니다.</p>\n    <div class=\"card\" data-chart=\"area\" data-ds=\"일별\" data-agg=\"sum\" data-x=\"월\" data-y=\"금액\" data-drill data-title=\"월별 금액\" data-height=\"240\" data-colors=\"#7c3aed\"></div>\n    <div class=\"grid-2\">\n      <div class=\"card\" data-chart=\"bar\" data-ds=\"일별\" data-agg=\"sum\" data-x=\"요일\" data-y=\"건수,수량\" data-drill data-title=\"요일별 건수·수량 (범례 클릭)\" data-height=\"230\"></div>\n      <div class=\"card\" data-chart=\"line\" data-ds=\"일별\" data-agg=\"avg\" data-x=\"월\" data-y=\"금액\" data-title=\"월별 일자·분류·상태당 평균 금액\" data-height=\"230\" data-colors=\"#0891b2\"></div>\n    </div>\n  </section>\n\n  <section data-tab=\"구성\">\n    <p class=\"muted how\">도넛 조각이나 막대를 누르면 그 분류·상태만 남습니다. 다른 탭과 숫자도 함께 바뀝니다.</p>\n    <div class=\"grid-2\">\n      <div class=\"card\" data-chart=\"donut\" data-ds=\"일별\" data-agg=\"sum\" data-label=\"분류\" data-value=\"금액\" data-drill data-title=\"분류별 금액\" data-height=\"250\"></div>\n      <div class=\"card\" data-chart=\"hbar\" data-ds=\"일별\" data-agg=\"sum\" data-x=\"상태\" data-y=\"건수\" data-order=\"value-desc\" data-drill data-title=\"상태별 건수\" data-height=\"250\" data-colors=\"#f59e0b\"></div>\n    </div>\n    <h3>분류 × 상태</h3>\n    <div data-table data-ds=\"일별\" data-agg=\"sum\" data-by=\"분류,상태\" data-cols=\"분류,상태,건수,수량,금액\" data-group=\"분류\" data-total=\"건수,수량,금액\" data-drill=\"상태\" data-sort></div>\n  </section>\n\n  <section data-tab=\"고객\">\n    <p class=\"muted how\">기간 매출 상위 300명. 위의 <b>분류</b> 필터가 적용됩니다 (이 데이터셋에는 상태·월·요일이 없어서 그 필터는 영향이 없습니다).</p>\n    <div class=\"grid-2 cust\">\n      <div class=\"card\" data-chart=\"hbar\" data-ds=\"고객분류\" data-agg=\"sum\" data-x=\"고객\" data-y=\"금액\" data-order=\"value-desc\" data-limit=\"12\" data-title=\"상위 12명 금액\" data-height=\"320\" data-colors=\"#16a34a\"></div>\n      <div data-table data-ds=\"고객분류\" data-agg=\"sum\" data-by=\"고객\" data-cols=\"고객,건수,금액\" data-total=\"건수,금액\" data-order=\"금액 desc\" data-sort data-page=\"15\"></div>\n    </div>\n  </section>\n\n  <section data-tab=\"일자별 상세\">\n    <div class=\"f-row\">\n      <input data-search data-ds=\"일별\" placeholder=\"일자·분류·상태 검색 (예: 2024-03, 도서)\">\n      <span class=\"muted small\">행을 누르면 그 일자로 걸러집니다 · 머리글을 누르면 정렬</span>\n    </div>\n    <div data-table data-ds=\"일별\" data-cols=\"일자,요일,분류,상태,건수,수량,금액\" data-total=\"건수,수량,금액\" data-drill=\"일자\" data-sort data-page=\"25\"></div>\n  </section>\n</div>\n\n<footer class=\"foot muted\">샘플 PostgreSQL · big_orders · 필터·집계는 이 화면 안에서만 계산합니다 (DB에 다시 묻지 않음) · sqltree 리포트</footer>\n",
+ "css": ":root { --rp-accent: #7c3aed; }\n.top { padding-bottom: 10px; border-bottom: 3px solid var(--rp-accent); }\n.eyebrow { font-size: 11px; letter-spacing: 2px; color: var(--rp-accent); font-weight: 700; }\n.top h1 { margin: 2px 0 4px; font-size: 26px; }\n.filters { margin: 14px 0 6px; padding: 12px 14px; border: 1px solid var(--rp-border); border-radius: 10px; background: var(--rp-card); display: flex; flex-direction: column; gap: 9px; }\n.f-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }\n.f-label { font-size: 12px; font-weight: 600; color: var(--rp-muted); min-width: 44px; }\n.f-label.gap { min-width: 0; margin-left: 10px; }\n.kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); }\n.kpi small { display: block; margin-top: 3px; }\nhtml.rp-filtered .kpi b { color: var(--rp-accent); }\n.card { padding: 10px 12px 4px; margin-bottom: 14px; }\n.card .rp-chart { margin: 0; }\n.how { font-size: 12px; margin: 0 0 10px; }\n.cust { grid-template-columns: 1fr 1fr; align-items: start; }\n.small { font-size: 12px; }\ninput[data-search] { min-width: 300px; }\n.foot { margin-top: 26px; padding-top: 10px; border-top: 1px solid var(--rp-border); font-size: 11px; }\n@media (max-width: 900px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } .cust { grid-template-columns: 1fr; } }\n@media print { .filters { display: none; } }\n",
+ "updatedAt": 0,
+ "updatedBy": "sample"
+}

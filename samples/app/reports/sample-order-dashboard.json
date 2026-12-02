@@ -1,0 +1,118 @@
+{
+ "id": "sample-order-dashboard",
+ "name": "주문 분석 대시보드",
+ "folder": "샘플",
+ "description": "big_orders(2024년 약 100만 건) 기준. 기간 비교 지표, 월별 추이, 분류·요일×시간대 분석, 상위 고객, 분류·상태 집계 · 샘플 DB(samples/setup.sh)의 PostgreSQL shop 기준",
+ "connId": "",
+ "params": [
+  {
+   "name": "시작일",
+   "label": "시작일",
+   "kind": "date",
+   "default": "2024-07-01",
+   "required": true,
+   "options": [],
+   "optionsSql": "",
+   "placeholder": ""
+  },
+  {
+   "name": "끝일",
+   "label": "끝일",
+   "kind": "date",
+   "default": "2024-12-31",
+   "required": true,
+   "options": [],
+   "optionsSql": "",
+   "placeholder": ""
+  },
+  {
+   "name": "분류",
+   "label": "분류",
+   "kind": "multi",
+   "default": "",
+   "required": false,
+   "options": [],
+   "optionsSql": "SELECT DISTINCT category FROM big_orders ORDER BY 1",
+   "placeholder": ""
+  },
+  {
+   "name": "상태",
+   "label": "주문 상태",
+   "kind": "select",
+   "default": "",
+   "required": false,
+   "options": [
+    {
+     "value": "NEW",
+     "label": "신규"
+    },
+    {
+     "value": "PAID",
+     "label": "결제"
+    },
+    {
+     "value": "SHIPPED",
+     "label": "배송"
+    },
+    {
+     "value": "CANCELLED",
+     "label": "취소"
+    }
+   ],
+   "optionsSql": "",
+   "placeholder": ""
+  },
+  {
+   "name": "상위N",
+   "label": "상위 고객 수",
+   "kind": "number",
+   "default": "15",
+   "required": true,
+   "options": [],
+   "optionsSql": "",
+   "placeholder": ""
+  }
+ ],
+ "datasets": [
+  {
+   "name": "요약",
+   "connId": "",
+   "sql": "WITH p AS (\n  SELECT CAST(:시작일 AS date) AS s, CAST(:끝일 AS date) + 1 AS e\n), b AS (\n  SELECT o.amount, o.status, o.customer, CASE WHEN o.created_at >= p.s THEN '현재' ELSE '이전' END AS 구간\n  FROM big_orders o, p\n  WHERE o.created_at >= p.s - (p.e - p.s) AND o.created_at < p.e\n    [[ AND o.category IN (:분류) ]] [[ AND o.status = :상태 ]]\n)\nSELECT\n  COUNT(*) FILTER (WHERE 구간 = '현재') AS 주문수,\n  COUNT(*) FILTER (WHERE 구간 = '이전') AS 이전주문수,\n  COALESCE(SUM(amount) FILTER (WHERE 구간 = '현재' AND status <> 'CANCELLED'), 0) AS 매출,\n  COALESCE(SUM(amount) FILTER (WHERE 구간 = '이전' AND status <> 'CANCELLED'), 0) AS 이전매출,\n  COUNT(DISTINCT customer) FILTER (WHERE 구간 = '현재') AS 고객수,\n  COUNT(DISTINCT customer) FILTER (WHERE 구간 = '이전') AS 이전고객수,\n  ROUND(AVG(amount) FILTER (WHERE 구간 = '현재' AND status <> 'CANCELLED'), 1) AS 객단가,\n  ROUND(AVG(amount) FILTER (WHERE 구간 = '이전' AND status <> 'CANCELLED'), 1) AS 이전객단가,\n  COUNT(*) FILTER (WHERE 구간 = '현재' AND status = 'CANCELLED')::numeric / NULLIF(COUNT(*) FILTER (WHERE 구간 = '현재'), 0) AS 취소율,\n  COUNT(*) FILTER (WHERE 구간 = '이전' AND status = 'CANCELLED')::numeric / NULLIF(COUNT(*) FILTER (WHERE 구간 = '이전'), 0) AS 이전취소율,\n  (SELECT s - (e - s) FROM p) AS 이전시작,\n  (SELECT s - 1 FROM p) AS 이전끝\nFROM b",
+   "maxRows": 0
+  },
+  {
+   "name": "월별",
+   "connId": "",
+   "sql": "SELECT to_char(date_trunc('month', created_at), 'YYYY-MM') AS 월,\n  COUNT(*) AS 주문수,\n  SUM(amount) FILTER (WHERE status <> 'CANCELLED') AS 매출,\n  SUM(amount) FILTER (WHERE status = 'CANCELLED') AS 취소금액,\n  ROUND(AVG(amount) FILTER (WHERE status <> 'CANCELLED'), 0) AS 객단가,\n  SUM(SUM(amount) FILTER (WHERE status <> 'CANCELLED')) OVER (ORDER BY date_trunc('month', created_at)) AS 누적매출,\n  SUM(amount) FILTER (WHERE status <> 'CANCELLED')\n    / NULLIF(LAG(SUM(amount) FILTER (WHERE status <> 'CANCELLED')) OVER (ORDER BY date_trunc('month', created_at)), 0) - 1 AS 전월대비\nFROM big_orders\nWHERE created_at >= :시작일 AND created_at < CAST(:끝일 AS date) + 1\n  [[ AND category IN (:분류) ]] [[ AND status = :상태 ]]\nGROUP BY date_trunc('month', created_at)\nORDER BY 1",
+   "maxRows": 0
+  },
+  {
+   "name": "분류별",
+   "connId": "",
+   "sql": "SELECT category AS 분류,\n  COUNT(*) AS 주문수,\n  SUM(amount) FILTER (WHERE status <> 'CANCELLED') AS 매출,\n  SUM(amount) FILTER (WHERE status <> 'CANCELLED') / NULLIF(SUM(SUM(amount) FILTER (WHERE status <> 'CANCELLED')) OVER (), 0) AS 비중,\n  ROUND(AVG(qty), 2) AS 평균수량\nFROM big_orders\nWHERE created_at >= :시작일 AND created_at < CAST(:끝일 AS date) + 1\n  [[ AND category IN (:분류) ]] [[ AND status = :상태 ]]\nGROUP BY category\nORDER BY 매출 DESC NULLS LAST",
+   "maxRows": 0
+  },
+  {
+   "name": "요일시간",
+   "connId": "",
+   "sql": "SELECT EXTRACT(ISODOW FROM created_at)::int AS 번호,\n  (ARRAY['월','화','수','목','금','토','일'])[EXTRACT(ISODOW FROM created_at)::int] AS 요일,\n  COUNT(*) FILTER (WHERE EXTRACT(HOUR FROM created_at) < 6) AS 새벽,\n  COUNT(*) FILTER (WHERE EXTRACT(HOUR FROM created_at) BETWEEN 6 AND 11) AS 오전,\n  COUNT(*) FILTER (WHERE EXTRACT(HOUR FROM created_at) BETWEEN 12 AND 17) AS 오후,\n  COUNT(*) FILTER (WHERE EXTRACT(HOUR FROM created_at) >= 18) AS 저녁,\n  COUNT(*) AS 합계\nFROM big_orders\nWHERE created_at >= :시작일 AND created_at < CAST(:끝일 AS date) + 1\n  [[ AND category IN (:분류) ]] [[ AND status = :상태 ]]\nGROUP BY 1, 2\nORDER BY 1",
+   "maxRows": 0
+  },
+  {
+   "name": "상위고객",
+   "connId": "",
+   "sql": "SELECT * FROM (\n  SELECT RANK() OVER (ORDER BY SUM(amount) DESC) AS 순위,\n    customer AS 고객,\n    COUNT(*) AS 주문수,\n    SUM(amount) AS 매출,\n    ROUND(AVG(amount), 1) AS 객단가,\n    MAX(created_at)::date AS 최근주문일,\n    CASE WHEN PERCENT_RANK() OVER (ORDER BY SUM(amount) DESC) < 0.01 THEN 'VIP'\n         WHEN PERCENT_RANK() OVER (ORDER BY SUM(amount) DESC) < 0.10 THEN '우수'\n         ELSE '일반' END AS 등급\n  FROM big_orders\n  WHERE created_at >= :시작일 AND created_at < CAST(:끝일 AS date) + 1 AND status <> 'CANCELLED'\n    [[ AND category IN (:분류) ]]\n  GROUP BY customer\n) t\nWHERE 순위 <= CAST(:상위N AS integer)\nORDER BY 순위, 고객",
+   "maxRows": 0
+  },
+  {
+   "name": "분류상태",
+   "connId": "",
+   "sql": "SELECT category AS 분류, status AS 상태,\n  COUNT(*) AS 건수,\n  SUM(amount) AS 금액,\n  ROUND(AVG(amount), 1) AS 평균금액,\n  SUM(qty) AS 수량\nFROM big_orders\nWHERE created_at >= :시작일 AND created_at < CAST(:끝일 AS date) + 1\n  [[ AND category IN (:분류) ]] [[ AND status = :상태 ]]\nGROUP BY category, status\nORDER BY category, CASE status WHEN 'NEW' THEN 1 WHEN 'PAID' THEN 2 WHEN 'SHIPPED' THEN 3 ELSE 4 END",
+   "maxRows": 0
+  }
+ ],
+ "template": "{#- 이전 같은 길이 기간과 비교한 증감 배지 (inverse=true: 낮을수록 좋은 지표) -#}\n{% macro delta(cur, prev, inverse=false) -%}\n  {%- if prev and prev != 0 -%}\n    {%- set d = (cur - prev) / prev -%}\n    {%- set good = (d >= 0) != inverse -%}\n    <span class=\"badge {{ 'up' if good else 'down' }}\">{{ '▲' if d >= 0 else '▼' }} {{ d | abs | pct }}</span>\n  {%- else -%}\n    <span class=\"badge\">비교 기간 자료 없음</span>\n  {%- endif -%}\n{%- endmacro %}\n{% set s = 요약.first %}\n{% set 분류목록 = params.분류 | join(', ') if params.분류 else '전체' %}\n{% set 상태이름 = {'NEW': '신규', 'PAID': '결제', 'SHIPPED': '배송', 'CANCELLED': '취소'} %}\n\n<header class=\"hero\">\n  <div>\n    <div class=\"eyebrow\">ORDER ANALYTICS</div>\n    <h1>{{ report.name }}</h1>\n    <p class=\"muted\">{{ params.시작일 | date('YYYY.MM.DD') }} ~ {{ params.끝일 | date('YYYY.MM.DD') }}\n      · 분류 {{ 분류목록 }} · 상태 {{ 상태이름[params.상태] if params.상태 else '전체' }}</p>\n  </div>\n  <div class=\"stamp\">\n    <span>생성</span><b>{{ now('%Y-%m-%d %H:%M') }}</b>\n    <span>비교 기간</span><b>{{ s.이전시작 | date('MM.DD') }} ~ {{ s.이전끝 | date('MM.DD') }}</b>\n  </div>\n</header>\n\n<div class=\"kpis\">\n  <div class=\"kpi\"><span>매출 (취소 제외)</span><b>{{ s.매출 | number }}</b>{{ delta(s.매출, s.이전매출) }}</div>\n  <div class=\"kpi\"><span>주문 수</span><b>{{ s.주문수 | number }}</b>{{ delta(s.주문수, s.이전주문수) }}</div>\n  <div class=\"kpi\"><span>구매 고객</span><b>{{ s.고객수 | number }}</b>{{ delta(s.고객수, s.이전고객수) }}</div>\n  <div class=\"kpi\"><span>객단가</span><b>{{ s.객단가 | number(1) }}</b>{{ delta(s.객단가, s.이전객단가) }}</div>\n  <div class=\"kpi\"><span>취소율</span><b>{{ s.취소율 | pct }}</b>{{ delta(s.취소율, s.이전취소율, true) }}</div>\n</div>\n\n<h2>월별 추이</h2>\n<div class=\"grid-2\">\n  <div class=\"card\" data-chart=\"stacked\" data-ds=\"월별\" data-x=\"월\" data-y=\"매출,취소금액\" data-title=\"월 매출과 취소 금액\" data-colors=\"#2563eb,#f87171\"></div>\n  <div class=\"card\" data-chart=\"area\" data-ds=\"월별\" data-x=\"월\" data-y=\"누적매출\" data-title=\"누적 매출\" data-colors=\"#059669\"></div>\n</div>\n\n{% set mx = (월별.rows | map(attribute='매출') | reject('none') | max) or 1 %}\n<table class=\"rp month-table\">\n  <thead><tr><th>월</th><th class=\"num\">주문 수</th><th class=\"num\">매출</th><th class=\"bar-col\"></th><th class=\"num\">객단가</th><th class=\"num\">전월 대비</th><th class=\"num\">누적 매출</th></tr></thead>\n  <tbody>\n  {% for r in 월별.rows %}\n    <tr>\n      <td>{{ r.월 }}</td>\n      <td class=\"num\">{{ r.주문수 | number }}</td>\n      <td class=\"num\">{{ r.매출 | number }}</td>\n      <td class=\"bar-col\"><i style=\"width: {{ ((r.매출 or 0) / mx * 100) | round(1) }}%\"></i></td>\n      <td class=\"num\">{{ r.객단가 | number }}</td>\n      <td class=\"num\">\n        {%- if r.전월대비 is none %}<span class=\"muted\">-</span>\n        {%- else %}<span class=\"badge {{ 'up' if r.전월대비 >= 0 else 'down' }}\">{{ '▲' if r.전월대비 >= 0 else '▼' }} {{ r.전월대비 | abs | pct }}</span>{% endif -%}\n      </td>\n      <td class=\"num\">{{ r.누적매출 | number }}</td>\n    </tr>\n  {% else %}\n    <tr><td colspan=\"7\" class=\"empty\">조건에 맞는 주문이 없습니다.</td></tr>\n  {% endfor %}\n  </tbody>\n  <tfoot><tr><td>합계</td><td class=\"num\">{{ 월별.rows | sum(attribute='주문수') | number }}</td><td class=\"num\">{{ 월별.rows | sum(attribute='매출') | number }}</td><td></td><td></td><td></td><td></td></tr></tfoot>\n</table>\n\n<h2>분류 분석</h2>\n<div class=\"grid-3\">\n  <div class=\"card\" data-chart=\"donut\" data-ds=\"분류별\" data-label=\"분류\" data-value=\"매출\" data-title=\"매출 비중\"></div>\n  <div class=\"card\" data-chart=\"hbar\" data-ds=\"분류별\" data-x=\"분류\" data-y=\"매출\" data-title=\"분류별 매출\"></div>\n  <div class=\"card\">\n    <div class=\"rp-chart-title\">분류 순위</div>\n    <ol class=\"rank\">\n    {% for r in 분류별.rows %}\n      <li><b>{{ r.분류 }}</b><span>{{ r.비중 | pct }}</span><small>{{ r.주문수 | number }}건 · 평균 {{ r.평균수량 }}개</small></li>\n    {% endfor %}\n    </ol>\n  </div>\n</div>\n\n<h2>요일 × 시간대 주문 수</h2>\n{% set ns = namespace(mx=0, mn=none) %}\n{% for r in 요일시간.rows %}{% for k in ['새벽', '오전', '오후', '저녁'] %}\n  {% if r[k] > ns.mx %}{% set ns.mx = r[k] %}{% endif %}\n  {% if ns.mn is none or r[k] < ns.mn %}{% set ns.mn = r[k] %}{% endif %}\n{% endfor %}{% endfor %}\n{% set span = (ns.mx - (ns.mn or 0)) or 1 %}\n<table class=\"rp heat\">\n  <thead><tr><th>요일</th><th class=\"num\">새벽 0–6시</th><th class=\"num\">오전 6–12시</th><th class=\"num\">오후 12–18시</th><th class=\"num\">저녁 18–24시</th><th class=\"num\">합계</th></tr></thead>\n  <tbody>\n  {% for r in 요일시간.rows %}\n    <tr class=\"{{ 'weekend' if r.번호 >= 6 }}\">\n      <td>{{ r.요일 }}</td>\n      {% for k in ['새벽', '오전', '오후', '저녁'] %}\n      <td class=\"num\" style=\"--h: {{ ((r[k] - (ns.mn or 0)) / span) | round(3) }}\">{{ r[k] | number }}</td>\n      {% endfor %}\n      <td class=\"num\"><b>{{ r.합계 | number }}</b></td>\n    </tr>\n  {% endfor %}\n  </tbody>\n</table>\n<p class=\"muted small\">색이 진할수록 주문이 많습니다 (가장 적은 칸 {{ ns.mn | number }}건 ~ 가장 많은 칸 {{ ns.mx | number }}건). 주말은 이름을 굵게 표시했습니다.</p>\n\n<div class=\"page-break\"></div>\n\n<h2>상위 고객 {{ params.상위N }}명</h2>\n{% set 등급별 = 상위고객.rows | groupby('등급') %}\n<p class=\"muted\">\n  {% for g in 등급별 %}<span class=\"tier tier-{{ g.grouper }}\">{{ g.grouper }}</span> {{ g.list | length }}명{{ ' · ' if not loop.last }}{% endfor %}\n  — 등급은 기간 내 전체 고객 중 매출 순위 상위 1%(VIP)·10%(우수) 기준\n</p>\n<table class=\"rp\">\n  <thead><tr><th class=\"num\">순위</th><th>고객</th><th>등급</th><th class=\"num\">주문 수</th><th class=\"num\">매출</th><th class=\"num\">객단가</th><th>최근 주문</th></tr></thead>\n  <tbody>\n  {% for r in 상위고객.rows %}\n    <tr>\n      <td class=\"num\">{{ r.순위 }}</td>\n      <td>{{ r.고객 }}</td>\n      <td><span class=\"tier tier-{{ r.등급 }}\">{{ r.등급 }}</span></td>\n      <td class=\"num\">{{ r.주문수 | number }}</td>\n      <td class=\"num\">{{ r.매출 | number(1) }}</td>\n      <td class=\"num\">{{ r.객단가 | number(1) }}</td>\n      <td>{{ r.최근주문일 | date('YYYY.MM.DD') }}</td>\n    </tr>\n  {% endfor %}\n  </tbody>\n</table>\n\n<h2>분류 · 상태별 집계</h2>\n<p class=\"muted\">머리글을 누르면 정렬됩니다. 분류마다 소계, 맨 아래 합계.</p>\n<div data-table data-ds=\"분류상태\" data-cols=\"분류,상태,건수:건수,수량,금액:금액(원),평균금액:평균 금액\" data-total=\"건수,수량,금액\" data-group=\"분류\" data-sort></div>\n\n<footer class=\"foot muted\">\n  데이터: 샘플 PostgreSQL · big_orders · 매출은 취소(CANCELLED)를 뺀 금액 · sqltree 리포트\n</footer>\n",
+ "css": ":root { --rp-accent: #2563eb; }\n.hero { display: flex; justify-content: space-between; align-items: flex-end; gap: 24px; padding-bottom: 14px; margin-bottom: 6px; border-bottom: 3px solid var(--rp-accent); }\n.eyebrow { font-size: 11px; letter-spacing: 2px; color: var(--rp-accent); font-weight: 700; }\n.hero h1 { margin: 2px 0 4px; font-size: 26px; }\n.stamp { display: grid; grid-template-columns: auto auto; gap: 2px 10px; font-size: 12px; color: var(--rp-muted); text-align: right; }\n.stamp b { color: var(--rp-fg); font-weight: 600; }\n.kpis { grid-template-columns: repeat(5, minmax(0, 1fr)); }\n.card { padding: 10px 12px 4px; }\n.card .rp-chart { margin: 0; }\n.month-table .bar-col { width: 18%; }\n.month-table .bar-col i { display: block; height: 10px; border-radius: 3px; background: linear-gradient(90deg, #93c5fd, var(--rp-accent)); }\n.rank { margin: 4px 0 0; padding-left: 20px; }\n.rank li { padding: 6px 0; border-bottom: 1px solid var(--rp-border); }\n.rank li b { display: inline-block; min-width: 46px; }\n.rank li span { float: right; font-weight: 700; color: var(--rp-accent); }\n.rank li small { display: block; color: var(--rp-muted); }\n.heat td[style] { background: rgba(37, 99, 235, calc(0.08 + var(--h) * 0.62)) !important; color: var(--rp-fg); }\n.heat tr.weekend td:first-child { font-weight: 700; color: #b91c1c; }\n.small { font-size: 12px; }\n.tier { display: inline-block; padding: 0 8px; border-radius: 10px; font-size: 11px; font-weight: 700; border: 1px solid var(--rp-border); }\n.tier-VIP { background: #fef3c7; color: #92400e; border-color: #fcd34d; }\n.tier-우수 { background: #dbeafe; color: #1e40af; border-color: #93c5fd; }\n.tier-일반 { background: var(--rp-card); color: var(--rp-muted); }\n.foot { margin-top: 28px; padding-top: 10px; border-top: 1px solid var(--rp-border); font-size: 11px; }\n@media (max-width: 900px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } .grid-3 { grid-template-columns: 1fr; } }\n@media print { .heat td[style] { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }\n",
+ "updatedAt": 0,
+ "updatedBy": "sample"
+}

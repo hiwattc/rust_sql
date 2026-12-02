@@ -96,7 +96,12 @@ export interface ExecItem {
   error: string | null;
   results: Result[];
   warnings: string[];
+  /** In the bridge: running the statement plus reading its rows. */
   elapsedMs: number;
+  /** Part of elapsedMs spent reading rows. */
+  readMs?: number;
+  /** Bridge round trip seen from the Rust side (elapsedMs plus passing the rows over). */
+  bridgeMs?: number;
 }
 
 export interface PlanNode {
@@ -262,7 +267,136 @@ export const api = {
   mcpToken: (renew: boolean) => invoke<string>("mcp_token", { renew }),
   mcpTools: () => invoke<[{ name: string; description: string; readOnly: boolean }[], string]>("mcp_tools"),
   mcpReply: (id: number, reply: { ok: boolean; text: string }) => invoke<void>("mcp_reply", { id, reply }),
+  reportList: () => invoke<ReportSummary[]>("report_list"),
+  reportGet: (id: string) => invoke<Report>("report_get", { id }),
+  reportSave: (report: Report) => invoke<{ report: Report; warnings: string[] }>("report_save", { report }),
+  reportDelete: (id: string) => invoke<void>("report_delete", { id }),
+  reportVersions: (id: string) => invoke<ReportVersion[]>("report_versions", { id }),
+  reportVersion: (id: string, ts: number) => invoke<Report>("report_version", { id, ts }),
+  reportDeleted: () => invoke<ReportVersion[]>("report_deleted"),
+  reportRun: (report: Report, values: Record<string, unknown>, only: string[] | null, maxRows: number | null = null, fresh = false) =>
+    invoke<ReportRun>("report_run", { report, values, only, maxRows, fresh }),
+  reportCacheClear: () => invoke<number>("report_cache_clear"),
+  artifactList: () => invoke<ArtifactSummary[]>("artifact_list"),
+  artifactGet: (id: string) => invoke<Artifact>("artifact_get", { id }),
+  artifactSave: (artifact: Artifact, by: "import" | null) => invoke<Artifact>("artifact_save", { artifact, by }),
+  artifactDelete: (id: string) => invoke<void>("artifact_delete", { id }),
+  artifactVersions: (id: string) => invoke<(ReportVersion & { size: number })[]>("artifact_versions", { id }),
+  artifactVersion: (id: string, ts: number) => invoke<Artifact>("artifact_version", { id, ts }),
+  artifactDeleted: () => invoke<ReportVersion[]>("artifact_deleted"),
+  treeGet: (kind: TreeKind) => invoke<TreeMeta>("tree_get", { kind }),
+  treeFolderCreate: (kind: TreeKind, path: string) => invoke<string>("tree_folder_create", { kind, path }),
+  treeFolderRename: (kind: TreeKind, path: string, name: string) => invoke<string>("tree_folder_rename", { kind, path, name }),
+  treeFolderDelete: (kind: TreeKind, path: string) => invoke<void>("tree_folder_delete", { kind, path }),
+  treeMoveItems: (kind: TreeKind, ids: string[], folder: string, before: string | null) => invoke<void>("tree_move_items", { kind, ids, folder, before }),
+  treeMoveFolder: (kind: TreeKind, path: string, parent: string, before: string | null) => invoke<string>("tree_move_folder", { kind, path, parent, before }),
+  samplesInstall: () => invoke<{ reports: number; artifacts: number }>("samples_install"),
+  reportRender: (report: Report, datasets: DatasetResult[], values: Record<string, unknown>) => invoke<ReportRun>("report_render", { report, datasets, values }),
+  reportOptions: (report: Report) => invoke<Record<string, { Ok?: ParamOption[]; Err?: string }>>("report_options", { report }),
+  reportXlsx: (path: string, sheets: { name: string; columns: string[]; rows: unknown[][] }[]) => invoke<void>("report_xlsx", { path, sheets }),
+  reportOpenBrowser: (html: string, name: string) => invoke<string>("report_open_browser", { html, name }),
 };
+
+export type TreeKind = "report" | "artifact";
+export interface TreeMeta {
+  folders: string[];
+  order: string[];
+}
+
+export interface Artifact {
+  id: string;
+  name: string;
+  folder: string;
+  description: string;
+  html: string;
+  updatedAt: number;
+  updatedBy: string;
+}
+export interface ArtifactSummary {
+  id: string;
+  name: string;
+  folder: string;
+  description: string;
+  size: number;
+  updatedAt: number;
+  updatedBy: string;
+}
+
+export type ParamKind = "text" | "number" | "date" | "datetime" | "select" | "multi" | "bool";
+export interface ParamOption {
+  value: string;
+  label: string;
+}
+export interface ReportParam {
+  name: string;
+  label: string;
+  kind: ParamKind;
+  default: string;
+  required: boolean;
+  options: ParamOption[];
+  optionsSql: string;
+  placeholder: string;
+}
+export interface ReportDataset {
+  name: string;
+  connId: string;
+  sql: string;
+  maxRows: number;
+  /** Always query (never reuse a cached result). */
+  noCache: boolean;
+}
+export interface Report {
+  id: string;
+  name: string;
+  folder: string;
+  description: string;
+  connId: string;
+  params: ReportParam[];
+  datasets: ReportDataset[];
+  template: string;
+  css: string;
+  updatedAt: number;
+  updatedBy: string;
+}
+export interface ReportSummary {
+  id: string;
+  name: string;
+  folder: string;
+  description: string;
+  connId: string;
+  datasets: number;
+  updatedAt: number;
+  updatedBy: string;
+}
+export interface ReportVersion {
+  ts: number;
+  name: string;
+  updatedBy: string;
+  deleted: boolean;
+}
+export interface DatasetResult {
+  name: string;
+  columns: string[];
+  numeric: boolean[];
+  rows: (string | number | boolean | null)[][];
+  truncated: boolean;
+  error: string | null;
+  execMs: number;
+  readMs: number;
+  elapsedMs: number;
+  /** A result fetched earlier and reused (ms since epoch of that fetch). */
+  cachedAt: number | null;
+}
+export interface ReportRun {
+  html: string;
+  error: { message: string; line: number | null } | null;
+  datasets: DatasetResult[];
+  used: string[];
+  warnings: string[];
+  values: Record<string, unknown>;
+  renderMs: number;
+  elapsedMs: number;
+}
 
 export const KIND_LABEL: Record<Kind, string> = {
   mysql: "MySQL",

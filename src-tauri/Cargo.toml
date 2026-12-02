@@ -1,6 +1,6 @@
 [package]
 name = "sqltree"
-version = "0.3.3"
+version = "0.4.0"
 description = "JDBC-based SQL query tool with a danger guard and an MCP server for Claude Code"
 edition = "2024"
 
@@ -36,6 +36,8 @@ aes = "0.8"
 cbc = { version = "0.1", features = ["block-padding"] }
 zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
 regex = "1.13.2"
+minijinja = { version = "2", features = ["json", "unicode", "fuel", "builtins"] }
+chrono = { version = "0.4.41", default-features = false, features = ["clock"] }
 
 [profile.release]
 codegen-units = 1

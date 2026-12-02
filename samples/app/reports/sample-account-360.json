@@ -1,0 +1,104 @@
+{
+ "id": "sample-account-360",
+ "name": "통합 계정 조회",
+ "folder": "샘플",
+ "description": "고객 한 명의 프로필·구매 요약·월별 추이·분류별 구매·주문/품목 내역·전체 고객 대비 순위 (customers / orders / order_items / products) · 샘플 DB(samples/setup.sh)의 PostgreSQL shop 기준",
+ "connId": "",
+ "params": [
+  {
+   "name": "고객",
+   "label": "고객",
+   "kind": "select",
+   "default": "9",
+   "required": true,
+   "options": [],
+   "optionsSql": "SELECT id, name || ' · ' || city || ' · ' || grade FROM customers ORDER BY name",
+   "placeholder": ""
+  },
+  {
+   "name": "시작일",
+   "label": "시작일",
+   "kind": "date",
+   "default": "year_start",
+   "required": true,
+   "options": [],
+   "optionsSql": "",
+   "placeholder": ""
+  },
+  {
+   "name": "끝일",
+   "label": "끝일",
+   "kind": "date",
+   "default": "today",
+   "required": true,
+   "options": [],
+   "optionsSql": "",
+   "placeholder": ""
+  },
+  {
+   "name": "상태",
+   "label": "주문 상태",
+   "kind": "multi",
+   "default": "",
+   "required": false,
+   "options": [],
+   "optionsSql": "SELECT DISTINCT status FROM orders ORDER BY 1",
+   "placeholder": ""
+  }
+ ],
+ "datasets": [
+  {
+   "name": "계정",
+   "connId": "",
+   "sql": "WITH spend AS (\n  SELECT c.id, COALESCE(SUM(i.qty * i.unit_price) FILTER (WHERE o.status <> '취소'), 0) AS 누적\n  FROM customers c\n  LEFT JOIN orders o ON o.customer_id = c.id\n  LEFT JOIN order_items i ON i.order_id = o.id\n  GROUP BY c.id\n)\nSELECT c.id AS 고객번호, c.name AS 이름, c.city AS 도시, c.grade AS 등급, c.joined_at AS 가입일,\n  CURRENT_DATE - c.joined_at AS 가입일수,\n  s.누적 AS 누적구매,\n  (SELECT COUNT(*) + 1 FROM spend x WHERE x.누적 > s.누적) AS 구매순위,\n  (SELECT COUNT(*) FROM customers) AS 전체고객수,\n  (SELECT COUNT(*) - 1 FROM customers x WHERE x.city = c.city) AS 같은도시고객\nFROM customers c JOIN spend s ON s.id = c.id\nWHERE c.id = :고객",
+   "maxRows": 0,
+   "noCache": false
+  },
+  {
+   "name": "요약",
+   "connId": "",
+   "sql": "SELECT\n  COUNT(DISTINCT o.id) AS 주문수,\n  COUNT(DISTINCT o.id) FILTER (WHERE o.status = '취소') AS 취소수,\n  COALESCE(SUM(i.qty * i.unit_price) FILTER (WHERE o.status <> '취소'), 0) AS 구매금액,\n  COALESCE(SUM(i.qty) FILTER (WHERE o.status <> '취소'), 0) AS 구매수량,\n  COUNT(DISTINCT i.product_id) FILTER (WHERE o.status <> '취소') AS 상품종류,\n  MIN(o.ordered_at) AS 첫주문일,\n  MAX(o.ordered_at) AS 최근주문일,\n  CURRENT_DATE - MAX(o.ordered_at) AS 경과일,\n  (SELECT AVG(t.amt) FROM (\n     SELECT SUM(i2.qty * i2.unit_price) AS amt FROM orders o2 JOIN order_items i2 ON i2.order_id = o2.id\n     WHERE o2.status <> '취소' AND o2.ordered_at >= :시작일 AND o2.ordered_at <= :끝일\n     GROUP BY o2.customer_id) t) AS 전체평균구매\nFROM orders o LEFT JOIN order_items i ON i.order_id = o.id\nWHERE o.customer_id = :고객 AND o.ordered_at >= :시작일 AND o.ordered_at <= :끝일 [[ AND o.status IN (:상태) ]]",
+   "maxRows": 0,
+   "noCache": false
+  },
+  {
+   "name": "월별",
+   "connId": "",
+   "sql": "WITH m AS (\n  SELECT generate_series(date_trunc('month', CAST(:시작일 AS date)), CAST(:끝일 AS date), interval '1 month')::date AS 월초\n)\nSELECT to_char(m.월초, 'YY.MM') AS 월,\n  COALESCE(SUM(i.qty * i.unit_price) FILTER (WHERE o.status <> '취소'), 0) AS 구매금액,\n  COALESCE(SUM(i.qty * i.unit_price) FILTER (WHERE o.status = '취소'), 0) AS 취소금액\nFROM m\nLEFT JOIN orders o ON o.customer_id = :고객 AND date_trunc('month', o.ordered_at) = m.월초\n  AND o.ordered_at >= :시작일 AND o.ordered_at <= :끝일 [[ AND o.status IN (:상태) ]]\nLEFT JOIN order_items i ON i.order_id = o.id\nGROUP BY m.월초 ORDER BY m.월초",
+   "maxRows": 0,
+   "noCache": false
+  },
+  {
+   "name": "분류별",
+   "connId": "",
+   "sql": "SELECT p.category AS 분류, SUM(i.qty * i.unit_price) AS 금액, SUM(i.qty) AS 수량\nFROM orders o JOIN order_items i ON i.order_id = o.id JOIN products p ON p.id = i.product_id\nWHERE o.customer_id = :고객 AND o.status <> '취소' AND o.ordered_at >= :시작일 AND o.ordered_at <= :끝일 [[ AND o.status IN (:상태) ]]\nGROUP BY p.category ORDER BY 금액 DESC",
+   "maxRows": 0,
+   "noCache": false
+  },
+  {
+   "name": "주문내역",
+   "connId": "",
+   "sql": "SELECT o.id AS 주문번호, o.ordered_at AS 주문일, o.status AS 상태,\n  COUNT(i.product_id) AS 품목수, COALESCE(SUM(i.qty), 0) AS 수량, COALESCE(SUM(i.qty * i.unit_price), 0) AS 금액,\n  string_agg(p.name, ', ' ORDER BY p.name) AS 상품\nFROM orders o LEFT JOIN order_items i ON i.order_id = o.id LEFT JOIN products p ON p.id = i.product_id\nWHERE o.customer_id = :고객 AND o.ordered_at >= :시작일 AND o.ordered_at <= :끝일 [[ AND o.status IN (:상태) ]]\nGROUP BY o.id, o.ordered_at, o.status\nORDER BY o.ordered_at DESC, o.id DESC",
+   "maxRows": 0,
+   "noCache": false
+  },
+  {
+   "name": "주문상세",
+   "connId": "",
+   "sql": "SELECT '#' || o.id || ' · ' || to_char(o.ordered_at, 'YYYY-MM-DD') || ' · ' || o.status AS 주문,\n  p.name AS 상품, p.category AS 분류, i.qty AS 수량, i.unit_price AS 단가, i.qty * i.unit_price AS 금액\nFROM orders o JOIN order_items i ON i.order_id = o.id JOIN products p ON p.id = i.product_id\nWHERE o.customer_id = :고객 AND o.ordered_at >= :시작일 AND o.ordered_at <= :끝일 [[ AND o.status IN (:상태) ]]\nORDER BY o.ordered_at DESC, o.id DESC, p.name",
+   "maxRows": 0,
+   "noCache": false
+  },
+  {
+   "name": "고객비교",
+   "connId": "",
+   "sql": "SELECT RANK() OVER (ORDER BY COALESCE(SUM(i.qty * i.unit_price) FILTER (WHERE o.status <> '취소'), 0) DESC) AS 순위,\n  c.name AS 이름, c.grade AS 등급, c.city AS 도시,\n  COUNT(DISTINCT o.id) AS 주문수,\n  COALESCE(SUM(i.qty * i.unit_price) FILTER (WHERE o.status <> '취소'), 0) AS 구매금액,\n  CASE WHEN c.id = :고객 THEN 1 ELSE 0 END AS 본인\nFROM customers c\nLEFT JOIN orders o ON o.customer_id = c.id AND o.ordered_at >= :시작일 AND o.ordered_at <= :끝일\nLEFT JOIN order_items i ON i.order_id = o.id\nGROUP BY c.id, c.name, c.grade, c.city\nORDER BY 순위, c.name",
+   "maxRows": 0,
+   "noCache": false
+  }
+ ],
+ "template": "{% set a = 계정.first %}\n{% set s = 요약.first %}\n{% set 상태색 = {'주문완료': 'st-new', '배송중': 'st-ship', '배송완료': 'st-done', '취소': 'st-cancel'} %}\n\n{% if not a.고객번호 %}\n  <div class=\"empty\">고객을 찾을 수 없습니다. 조회 변수에서 고객을 고르세요.</div>\n{% else %}\n\n<section class=\"account\">\n  <div class=\"avatar\">{{ a.이름[:1] }}</div>\n  <div class=\"who\">\n    <div class=\"name\">{{ a.이름 }} <span class=\"tier tier-{{ a.등급 }}\">{{ a.등급 }}</span></div>\n    <div class=\"muted\">고객번호 {{ '%05d' | format(a.고객번호) }} · {{ a.도시 }} · {{ a.가입일 | date('YYYY.MM.DD') }} 가입 ({{ a.가입일수 | number }}일째)</div>\n  </div>\n  <dl class=\"facts\">\n    <div><dt>전체 누적 구매</dt><dd>{{ a.누적구매 | number }}<small>원</small></dd></div>\n    <div><dt>구매 순위</dt><dd>{{ a.구매순위 }}<small> / {{ a.전체고객수 }}명</small></dd></div>\n    <div><dt>같은 도시 고객</dt><dd>{{ a.같은도시고객 }}<small>명</small></dd></div>\n  </dl>\n</section>\n\n<p class=\"muted period\">조회 기간 {{ params.시작일 | date('YYYY.MM.DD') }} ~ {{ params.끝일 | date('YYYY.MM.DD') }}\n  · 주문 상태 {{ params.상태 | join(', ') if params.상태 else '전체' }} · 생성 {{ now() }}</p>\n\n{#- 주의가 필요한 계정 상태 -#}\n{% set 취소율 = (s.취소수 / s.주문수) if s.주문수 else 0 %}\n{% set notes = [] %}\n{% if a.등급 == '휴면' %}{% set notes = notes + ['휴면 등급 계정입니다. 재활성화 안내 대상인지 확인하세요.'] %}{% endif %}\n{% if s.주문수 >= 2 and 취소율 >= 0.3 %}{% set notes = notes + ['기간 내 취소 비율이 ' ~ (취소율 | pct) ~ '로 높습니다.'] %}{% endif %}\n{% if s.경과일 is not none and s.경과일 > 90 %}{% set notes = notes + ['마지막 주문 후 ' ~ s.경과일 ~ '일이 지났습니다.'] %}{% endif %}\n{% if s.주문수 == 0 %}{% set notes = notes + ['조회 기간에 주문이 없습니다.'] %}{% endif %}\n{% if notes %}\n<div class=\"alerts\">{% for n in notes %}<div class=\"alert\">⚠ {{ n }}</div>{% endfor %}</div>\n{% endif %}\n\n<div class=\"kpis\">\n  <div class=\"kpi\"><span>구매 금액 (취소 제외)</span><b>{{ s.구매금액 | number }}</b>\n    {% if s.전체평균구매 %}{% set r = s.구매금액 / s.전체평균구매 %}\n      <span class=\"badge {{ 'up' if r >= 1 else 'down' }}\">고객 평균의 {{ r | pct(0) }}</span>{% endif %}</div>\n  <div class=\"kpi\"><span>주문 / 취소</span><b>{{ s.주문수 }} <small>/ {{ s.취소수 }}</small></b><small>취소율 {{ 취소율 | pct }}</small></div>\n  <div class=\"kpi\"><span>구매 수량</span><b>{{ s.구매수량 | number }}</b><small>상품 {{ s.상품종류 }}종</small></div>\n  <div class=\"kpi\"><span>최근 주문</span><b>{{ s.최근주문일 | date('MM.DD') | default('-') }}</b>\n    <small>{% if s.경과일 is not none %}{{ s.경과일 }}일 전{% else %}주문 없음{% endif %}</small></div>\n</div>\n\n<div class=\"grid-2\">\n  <div class=\"card\" data-chart=\"stacked\" data-ds=\"월별\" data-x=\"월\" data-y=\"구매금액,취소금액\" data-title=\"월별 구매 금액\" data-colors=\"#0d9488,#fca5a5\" data-height=\"230\"></div>\n  <div class=\"card\" data-chart=\"donut\" data-ds=\"분류별\" data-label=\"분류\" data-value=\"금액\" data-title=\"분류별 구매 비중\" data-height=\"230\"></div>\n</div>\n\n<div class=\"grid-2 split\">\n  <div>\n    <h2>최근 활동</h2>\n    <ol class=\"timeline\">\n    {% for o in 주문내역.rows[:6] %}\n      <li class=\"{{ 상태색[o.상태] | default('') }}\">\n        <time>{{ o.주문일 | date('YYYY.MM.DD') }}</time>\n        <div><b>#{{ o.주문번호 }}</b> <span class=\"status {{ 상태색[o.상태] | default('') }}\">{{ o.상태 }}</span></div>\n        <div class=\"muted\">{{ o.상품 | default('-') }} · {{ o.금액 | number }}원</div>\n      </li>\n    {% else %}\n      <li class=\"muted\">활동이 없습니다.</li>\n    {% endfor %}\n    </ol>\n  </div>\n  <div>\n    <h2>주문 목록 <small class=\"muted\">{{ 주문내역.count }}건</small></h2>\n    <table class=\"rp\">\n      <thead><tr><th>주문번호</th><th>주문일</th><th>상태</th><th class=\"num\">품목</th><th class=\"num\">금액</th></tr></thead>\n      <tbody>\n      {% for o in 주문내역.rows %}\n        <tr class=\"{{ 'cancelled' if o.상태 == '취소' }}\">\n          <td>#{{ o.주문번호 }}</td><td>{{ o.주문일 | date('YY.MM.DD') }}</td>\n          <td><span class=\"status {{ 상태색[o.상태] | default('') }}\">{{ o.상태 }}</span></td>\n          <td class=\"num\">{{ o.품목수 }}</td><td class=\"num\">{{ o.금액 | number }}</td>\n        </tr>\n      {% else %}\n        <tr><td colspan=\"5\" class=\"empty\">주문이 없습니다.</td></tr>\n      {% endfor %}\n      </tbody>\n      {% if 주문내역.count %}\n      <tfoot><tr><td colspan=\"3\">합계 (취소 포함)</td><td class=\"num\">{{ 주문내역.rows | sum(attribute='품목수') }}</td><td class=\"num\">{{ 주문내역.rows | sum(attribute='금액') | number }}</td></tr></tfoot>\n      {% endif %}\n    </table>\n  </div>\n</div>\n\n<h2>주문별 품목</h2>\n<div data-table data-ds=\"주문상세\" data-cols=\"상품,분류,수량,단가,금액\" data-group=\"주문\" data-total=\"수량,금액\" data-sort></div>\n\n<h2>전체 고객 중 위치 <small class=\"muted\">조회 기간 구매 금액 기준</small></h2>\n{% set top = (고객비교.rows | map(attribute='구매금액') | max) or 1 %}\n<table class=\"rp compare\">\n  <thead><tr><th class=\"num\">순위</th><th>고객</th><th>등급</th><th>도시</th><th class=\"num\">주문</th><th class=\"num\">구매 금액</th><th class=\"bar-col\"></th></tr></thead>\n  <tbody>\n  {% for r in 고객비교.rows %}\n    <tr class=\"{{ 'me' if r.본인 == 1 }}\">\n      <td class=\"num\">{{ r.순위 }}</td><td>{{ r.이름 }}{% if r.본인 == 1 %} <span class=\"me-tag\">조회 고객</span>{% endif %}</td>\n      <td><span class=\"tier tier-{{ r.등급 }}\">{{ r.등급 }}</span></td><td>{{ r.도시 }}</td>\n      <td class=\"num\">{{ r.주문수 }}</td><td class=\"num\">{{ r.구매금액 | number }}</td>\n      <td class=\"bar-col\"><i style=\"width: {{ (r.구매금액 / top * 100) | round(1) }}%\"></i></td>\n    </tr>\n  {% endfor %}\n  </tbody>\n</table>\n\n<footer class=\"foot muted\">샘플 PostgreSQL · 구매 금액 = 수량 × 단가 (취소 주문 제외) · sqltree 리포트</footer>\n{% endif %}\n",
+ "css": ":root { --rp-accent: #0d9488; }\n.account { display: flex; align-items: center; gap: 18px; padding: 18px 20px; border-radius: 10px; background: linear-gradient(120deg, #0f766e, #0d9488 55%, #14b8a6); color: #fff; }\n.account .muted { color: rgba(255, 255, 255, 0.82); }\n.avatar { flex: 0 0 56px; height: 56px; border-radius: 50%; display: grid; place-items: center; font-size: 24px; font-weight: 700; background: rgba(255, 255, 255, 0.2); border: 2px solid rgba(255, 255, 255, 0.55); }\n.who { flex: 1; min-width: 0; }\n.who .name { font-size: 22px; font-weight: 700; display: flex; align-items: center; gap: 8px; }\n.facts { display: flex; gap: 22px; margin: 0; }\n.facts div { text-align: right; }\n.facts dt { font-size: 11px; opacity: 0.8; }\n.facts dd { margin: 2px 0 0; font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }\n.facts small { font-size: 11px; font-weight: 400; opacity: 0.85; }\n.period { margin: 10px 0 4px; font-size: 12px; }\n.alerts { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }\n.alert { padding: 8px 12px; border-radius: 6px; background: #fff7ed; border: 1px solid #fdba74; color: #9a3412; font-size: 12.5px; }\n.kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); }\n.kpi b small { font-size: 14px; color: var(--rp-muted); font-weight: 500; }\n.kpi > small { display: block; margin-top: 4px; }\n.card { padding: 10px 12px 4px; }\n.card .rp-chart { margin: 0; }\n.split { grid-template-columns: 2fr 3fr; align-items: start; }\n.split h2 { margin-top: 14px; }\n.timeline { list-style: none; margin: 0; padding: 0 0 0 16px; border-left: 2px solid var(--rp-border); }\n.timeline li { position: relative; padding: 0 0 14px 14px; font-size: 12.5px; }\n.timeline li::before { content: \"\"; position: absolute; left: -23px; top: 3px; width: 12px; height: 12px; border-radius: 50%; background: var(--rp-bg); border: 2px solid var(--rp-accent); }\n.timeline li.st-cancel::before { border-color: #ef4444; }\n.timeline li.st-ship::before { border-color: #f59e0b; }\n.timeline li.st-new::before { border-color: #6366f1; }\n.timeline time { display: block; color: var(--rp-muted); font-size: 11px; }\n.status { display: inline-block; padding: 0 7px; border-radius: 9px; font-size: 11px; font-weight: 600; background: var(--rp-card); border: 1px solid var(--rp-border); }\n.status.st-done { background: #ecfdf5; color: #047857; border-color: #6ee7b7; }\n.status.st-ship { background: #fffbeb; color: #b45309; border-color: #fcd34d; }\n.status.st-new { background: #eef2ff; color: #4338ca; border-color: #a5b4fc; }\n.status.st-cancel { background: #fef2f2; color: #b91c1c; border-color: #fca5a5; }\ntr.cancelled td { color: var(--rp-muted); text-decoration: line-through; text-decoration-color: rgba(0, 0, 0, 0.25); }\ntr.cancelled td .status { text-decoration: none; }\n.tier { display: inline-block; padding: 0 8px; border-radius: 10px; font-size: 11px; font-weight: 700; background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; }\n.account .tier { background: rgba(255, 255, 255, 0.92); }\n.tier-VIP { background: #fef3c7 !important; color: #92400e; border-color: #fcd34d; }\n.tier-휴면 { background: #f3f4f6 !important; color: #6b7280; border-color: #d1d5db; }\n.compare tr.me td { background: #ccfbf1 !important; font-weight: 600; }\n.me-tag { font-size: 10px; padding: 0 6px; border-radius: 8px; background: var(--rp-accent); color: #fff; vertical-align: 1px; }\n.compare .bar-col { width: 22%; }\n.compare .bar-col i { display: block; height: 9px; border-radius: 3px; background: #99f6e4; }\n.compare tr.me .bar-col i { background: var(--rp-accent); }\n.foot { margin-top: 26px; padding-top: 10px; border-top: 1px solid var(--rp-border); font-size: 11px; }\n@media (max-width: 900px) { .account { flex-wrap: wrap; } .facts { width: 100%; justify-content: space-between; } .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } .split { grid-template-columns: 1fr; } }\n@media print { .account, .status, .tier, .alert, .compare tr.me td, .bar-col i { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }\n",
+ "updatedAt": 0,
+ "updatedBy": "sample"
+}

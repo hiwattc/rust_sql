@@ -9,6 +9,9 @@ import { initTitlebar } from "./titlebar";
 import { initSidebar } from "./sidebar";
 import { activeTab, allTabs, closeTab, initWorkspace, insertSql, newTab, openFile } from "./workspace";
 import { initMcpUi } from "./mcpui";
+import { initReports } from "./reports";
+import { initArtifacts } from "./artifacts";
+import { registerMode } from "./modes";
 import { historyDialog, settingsDialog } from "./panels";
 import { bootUnlock } from "./vault";
 import { debounce, dragSplit, errText, h, isMac, put, toast } from "./util";
@@ -86,7 +89,12 @@ async function boot() {
   const split = h("div", { class: "split-x" });
   const work = h("main", { class: "workspace" });
   const status = h("footer", { class: "statusbar" });
-  app.append(titlebar, h("div", { class: "body" }, side, split, work), status);
+  const body = h("div", { class: "body" }, side, split, work);
+  app.append(titlebar, body);
+  registerMode("sql", body);
+  initReports(app);
+  initArtifacts(app);
+  app.append(status);
 
   const sw = Number(localStorage.getItem("sqltree.sidebar")) || 280;
   side.style.width = `${sw}px`;

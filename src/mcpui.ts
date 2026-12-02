@@ -4,6 +4,8 @@ import { api, type Statement } from "./ipc";
 import { approveAgent, modal, btn } from "./dialogs";
 import { conn, emit, state } from "./state";
 import { activeTab, aiRun, newTab, type AiRunEvent } from "./workspace";
+import { openReport } from "./reports";
+import { currentMode, setMode } from "./modes";
 import { clear, errText, fmtTime, h, toast } from "./util";
 
 interface UiCall {
@@ -52,9 +54,17 @@ async function handle(call: UiCall) {
       }
       case "open_in_editor": {
         const a = call.args as { sql: string; connection?: string; title?: string };
+        if (currentMode() !== "sql") setMode("sql");
         const t = newTab({ connId: a.connection && conn(a.connection) ? a.connection : (activeTab()?.connId ?? null), sql: a.sql, title: a.title || "AI 쿼리" });
         toast(`AI가 '${t.title}' 탭에 SQL을 열었습니다. 검토 후 실행하세요.`, "info", 5000);
         await reply(true, `새 편집기 탭 '${t.title}'에 SQL을 열었습니다. 사용자가 검토 후 직접 실행합니다.`);
+        return;
+      }
+      case "open_report": {
+        const a = call.args as { id: string; params?: Record<string, unknown>; mode?: "view" | "edit" };
+        const ok = await openReport(a.id, { mode: a.mode ?? "view", params: a.params ?? undefined, run: true });
+        if (ok) toast("AI가 리포트를 열었습니다.", "info", 3000);
+        await reply(ok, ok ? "sqltree의 리포트 화면에 열었습니다." : "리포트를 열지 못했습니다 (사용자가 저장하지 않은 변경을 버리지 않았거나 리포트가 없음).");
         return;
       }
       case "get_editor": {

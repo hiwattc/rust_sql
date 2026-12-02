@@ -10,6 +10,7 @@ import { themeById } from "./themes";
 import { h, icon, isMac, modKey, put, showMenu } from "./util";
 import { exportDbeaver, importDbeaver } from "./dbeaver";
 import { activeTab, insertSql, newTab, openFile } from "./workspace";
+import { currentMode, setMode } from "./modes";
 import { monitorDialog } from "./monitor";
 
 export function initTitlebar(root: HTMLElement) {
@@ -30,6 +31,17 @@ export function initTitlebar(root: HTMLElement) {
         h("button", { class: "wc wc-close", title: "닫기", onclick: () => win.close() }, h("span", { class: "wc-x" })),
       );
   const menuBtn = (label: string, title: string, fn: (e?: MouseEvent) => void, ic?: HTMLElement) => h("button", { class: "tbar-btn", title, onclick: fn }, ic ?? null, label);
+  const reportBtn = menuBtn("리포트", "리포트: 쿼리 결과로 HTML 보고서 만들기 (SQL 화면과 전환)", () => setMode("report", true), icon("report"));
+  const artifactBtn = menuBtn("아티팩트", "아티팩트: HTML 게임·도구·데모 저장하고 실행 (SQL 화면과 전환)", () => setMode("artifact", true), icon("artifact"));
+  on("mode", () => {
+    reportBtn.classList.toggle("on", currentMode() === "report");
+    artifactBtn.classList.toggle("on", currentMode() === "artifact");
+  });
+  /** SQL-side actions go back to the SQL screen first. */
+  const sql = (fn: () => void) => () => {
+    if (currentMode() !== "sql") setMode("sql");
+    fn();
+  };
   const ai = h("button", { class: "ai-pill", title: "AI 활동 (MCP)", onclick: () => activityDialog() });
   const paintAi = async () => {
     const st = await api.mcpStatus().catch(() => ({ running: false, port: 0, url: "" }));
@@ -73,9 +85,11 @@ export function initTitlebar(root: HTMLElement) {
       "div",
       { class: "tbar-menu" },
       menuBtn("새 연결", "새 연결", () => connectionDialog(), icon("plus")),
-      menuBtn("새 쿼리", `새 SQL 편집기 (${modKey}+T)`, () => newTab()),
-      menuBtn("열기", `SQL 파일 열기 (${modKey}+O)`, () => openFile()),
-      menuBtn("기록", `쿼리 기록 (${modKey}+Shift+H)`, () => historyDialog((sql, id) => insertSql(sql, id || null)), icon("history")),
+      menuBtn("새 쿼리", `새 SQL 편집기 (${modKey}+T)`, sql(() => newTab())),
+      menuBtn("열기", `SQL 파일 열기 (${modKey}+O)`, sql(() => openFile())),
+      reportBtn,
+      artifactBtn,
+      menuBtn("기록", `쿼리 기록 (${modKey}+Shift+H)`, () => historyDialog((text, id) => sql(() => insertSql(text, id || null))()), icon("history")),
       menuBtn("모니터", "DB 세션·트랜잭션·락 모니터", (e?: MouseEvent) => {
         const cur = activeTab()?.connId;
         if (cur) return monitorDialog(cur);

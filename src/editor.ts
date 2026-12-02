@@ -7,6 +7,8 @@ import { sql, MySQL, MariaSQL, PostgreSQL, MSSQL, PLSQL, StandardSQL, type SQLDi
 import { HighlightStyle, syntaxHighlighting, indentUnit } from "@codemirror/language";
 import { indentWithTab } from "@codemirror/commands";
 import { tags as t } from "@lezer/highlight";
+import { html as htmlLang } from "@codemirror/lang-html";
+import { css as cssLang } from "@codemirror/lang-css";
 import type { Kind } from "./ipc";
 
 const highlight = HighlightStyle.define([
@@ -18,6 +20,10 @@ const highlight = HighlightStyle.define([
   { tag: [t.typeName, t.standard(t.typeName)], color: "var(--type)" },
   { tag: [t.operator, t.punctuation, t.bracket], color: "var(--op)" },
   { tag: [t.special(t.name), t.quote], color: "var(--fn)" },
+  { tag: [t.tagName, t.angleBracket], color: "var(--kw)" },
+  { tag: [t.attributeName, t.propertyName], color: "var(--type)" },
+  { tag: [t.attributeValue], color: "var(--str)" },
+  { tag: [t.className, t.labelName], color: "var(--fn)" },
 ]);
 
 const theme = EditorView.theme({
@@ -182,5 +188,68 @@ export function createEditor(parent: HTMLElement, doc: string, kind: Kind | unde
     setReadOnly(on) {
       view.dispatch({ effects: ro.reconfigure(on ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : []) });
     },
+  };
+}
+
+export interface CodeHandle {
+  view: EditorView;
+  getText(): string;
+  setText(s: string): void;
+  setKind(kind: Kind | undefined): void;
+  insert(text: string): void;
+  focus(): void;
+}
+
+/** A plain code editor (report template / CSS / dataset SQL) with the app's colors. */
+export function codeEditor(
+  parent: HTMLElement,
+  doc: string,
+  lang: "html" | "css" | "sql",
+  opts: { kind?: Kind; onChange: (text: string) => void; run?: () => void; save?: () => void },
+): CodeHandle {
+  const langC = new Compartment();
+  const langExt = (k: Kind | undefined) => (lang === "html" ? htmlLang({ autoCloseTags: true }) : lang === "css" ? cssLang() : sql({ dialect: dialectOf(k), upperCaseKeywords: true }));
+  const keys = Prec.highest(
+    keymap.of([
+      ...(opts.run ? [{ key: "Mod-Enter", run: () => (opts.run!(), true) }] : []),
+      ...(opts.save ? [{ key: "Mod-s", run: () => (opts.save!(), true), preventDefault: true }] : []),
+    ]),
+  );
+  let applying = false;
+  const view = new EditorView({
+    parent,
+    state: EditorState.create({
+      doc,
+      extensions: [
+        keys,
+        basicSetup,
+        keymap.of([indentWithTab]),
+        indentUnit.of("  "),
+        langC.of(langExt(opts.kind)),
+        syntaxHighlighting(highlight),
+        theme,
+        EditorView.lineWrapping,
+        EditorView.updateListener.of((u) => {
+          if (u.docChanged && !applying) opts.onChange(u.state.doc.toString());
+        }),
+      ],
+    }),
+  });
+  return {
+    view,
+    getText: () => view.state.doc.toString(),
+    setText(s) {
+      if (s === view.state.doc.toString()) return;
+      applying = true;
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: s } });
+      applying = false;
+    },
+    setKind: (k) => view.dispatch({ effects: langC.reconfigure(langExt(k)) }),
+    insert(text) {
+      const r = view.state.selection.main;
+      view.dispatch({ changes: { from: r.from, to: r.to, insert: text }, selection: { anchor: r.from + text.length } });
+      view.focus();
+    },
+    focus: () => view.focus(),
   };
 }

@@ -581,6 +581,7 @@ export async function run(t: Tab, mode: "statement" | "script") {
   paintToolbar();
   t.results.busy(true);
   try {
+    let sent = performance.now();
     let out: Outcome = await api.sqlExecute(t.connId, text, false, null);
     if (out.status === "needsConfirm") {
       t.results.busy(false);
@@ -596,6 +597,7 @@ export async function run(t: Tab, mode: "statement" | "script") {
         return;
       }
       t.results.busy(true);
+      sent = performance.now();
       out = await api.sqlExecute(t.connId, text, true, null);
     }
     if (out.status === "blocked") {
@@ -604,9 +606,10 @@ export async function run(t: Tab, mode: "statement" | "script") {
       t.results.show([]);
       return;
     }
+    const wallMs = performance.now() - sent;
     if (out.status === "done") {
       for (const it of out.items) if (it.ok) t.editor.flash(base + it.from, base + it.to);
-      t.results.show(out.items);
+      t.results.show(out.items, { wallMs });
       if (out.cancelled) t.results.log("warn", "사용자가 중지했습니다.");
       const cur = state.open.get(t.connId);
       if (cur) setOpen({ ...cur, autoCommit: out.autoCommit, txPending: out.txPending });

@@ -52,7 +52,12 @@ pub struct ExecItem {
     /// Bridge results: [{type:"rows", columns, rows, hasMore} | {type:"count", count}]
     pub results: Value,
     pub warnings: Value,
+    /// In the bridge: running the statement plus reading its rows.
     pub elapsed_ms: i64,
+    /// Part of elapsed_ms spent reading rows.
+    pub read_ms: i64,
+    /// Bridge round trip seen from here (elapsed plus passing the rows to this process).
+    pub bridge_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -234,18 +239,20 @@ impl Db {
                 break;
             }
             progress(i, statements.len());
+            let started = std::time::Instant::now();
             let r = self
                 .bridge
                 .call("execute", json!({ "conn": key, "sql": s.sql, "maxRows": max_rows.max(1), "timeoutSec": timeout_sec }))
                 .await;
-            let (ok, error, results, warnings, elapsed) = match r {
-                Ok(v) => {
+            let bridge_ms = started.elapsed().as_millis() as i64;
+            let (ok, error, results, warnings, elapsed, read_ms) = match r {
+                Ok(mut v) => {
                     if let Some(ac) = v.get("autoCommit").and_then(Value::as_bool) {
                         auto_commit = ac;
                     }
-                    (true, None, v["results"].clone(), v["warnings"].clone(), v["elapsedMs"].as_i64().unwrap_or(0))
+                    (true, None, v["results"].take(), v["warnings"].take(), v["elapsedMs"].as_i64().unwrap_or(0), v["readMs"].as_i64().unwrap_or(0))
                 }
-                Err(e) => (false, Some(e), json!([]), json!([]), 0),
+                Err(e) => (false, Some(e), json!([]), json!([]), 0, 0),
             };
             let rows = results
                 .as_array()
@@ -287,6 +294,8 @@ impl Db {
                 results,
                 warnings,
                 elapsed_ms: elapsed,
+                read_ms,
+                bridge_ms,
             });
             if failed && stop_on_error {
                 break;

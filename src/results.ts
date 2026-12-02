@@ -5,7 +5,7 @@ import { planView, type PlanCtx } from "./plan";
 import { Grid } from "./grid";
 import { valueViewer } from "./dialogs";
 import { state } from "./state";
-import { clear, errText, fmtMs, h, icon, put, toast } from "./util";
+import { clear, errText, fmtMs, fmtPhases, h, icon, put, toast } from "./util";
 
 interface Pane {
   label: string;
@@ -77,17 +77,33 @@ export class ResultPanel {
 
   /** Shows the results of a run (replacing the previous result sets). `fetchable: false` for rows
    *  that came from another connection (the AI agent's): no open cursor to page from here. */
-  show(items: ExecItem[], opts: { fetchable?: boolean } = {}) {
+  show(items: ExecItem[], opts: { fetchable?: boolean; wallMs?: number } = {}) {
+    const t0 = performance.now();
     this.panes = [];
+    // Logged after painting, so the time to show the results is known.
+    const logs: { kind: "ok" | "err" | "warn"; text: (dispMs: number) => string; sql?: string }[] = [];
+    const single = items.length === 1;
+    // Passing the response from the Rust side to this page (whole run).
+    const ipc = opts.wallMs != null ? Math.max(0, opts.wallMs - items.reduce((a, it) => a + (it.bridgeMs ?? it.elapsedMs), 0)) : null;
+    const timed = (it: ExecItem, rows: boolean) => (disp: number) => {
+      if (it.readMs == null || it.bridgeMs == null) return fmtMs(it.elapsedMs);
+      const pass = Math.max(0, it.bridgeMs - it.elapsedMs) + (single && ipc != null ? ipc : 0);
+      const parts: [string, number][] = [["DB 실행", it.elapsedMs - it.readMs]];
+      if (rows) parts.push(["행 읽기", it.readMs]);
+      parts.push(["앱 전달", pass]);
+      if (single) parts.push(["표시", disp]);
+      const total = it.elapsedMs + pass + (single ? disp : 0);
+      return fmtMs(Math.round(total)) + fmtPhases(parts);
+    };
     let lastRows: Pane | null = null;
     let anyError = false;
     items.forEach((it, idx) => {
       if (!it.ok) {
         anyError = true;
-        this.log("err", it.error ?? "오류", it.sql);
+        logs.push({ kind: "err", text: () => it.error ?? "오류", sql: it.sql });
         return;
       }
-      for (const w of it.warnings ?? []) this.log("warn", w);
+      for (const w of it.warnings ?? []) logs.push({ kind: "warn", text: () => w });
       for (const r of it.results) {
         if (r.type === "rows") {
           const pane: Pane = { label: "", sql: it.sql, elapsed: it.elapsedMs };
@@ -95,12 +111,17 @@ export class ResultPanel {
           this.panes.push(pane);
           pane.label = `결과 ${this.panes.length}`;
           lastRows = pane;
-          this.log("ok", `${r.rows.length.toLocaleString()}행${r.hasMore ? "+" : ""} 조회 · ${fmtMs(it.elapsedMs)}`, it.sql);
+          const t = timed(it, true);
+          logs.push({ kind: "ok", text: (d) => `${r.rows.length.toLocaleString()}행${r.hasMore ? "+" : ""} 조회 · ${t(d)}`, sql: it.sql });
         } else {
-          this.log("ok", `${it.verb || "문장"} 완료 · ${r.count.toLocaleString()}행 영향 · ${fmtMs(it.elapsedMs)}`, it.sql);
+          const t = timed(it, false);
+          logs.push({ kind: "ok", text: (d) => `${it.verb || "문장"} 완료 · ${r.count.toLocaleString()}행 영향 · ${t(d)}`, sql: it.sql });
         }
       }
-      if (!it.results.length) this.log("ok", `${it.verb || "문장"} 완료 · ${fmtMs(it.elapsedMs)}`, it.sql);
+      if (!it.results.length) {
+        const t = timed(it, false);
+        logs.push({ kind: "ok", text: (d) => `${it.verb || "문장"} 완료 · ${t(d)}`, sql: it.sql });
+      }
       void idx;
     });
     // Only the very last result set keeps an open cursor in the bridge.
@@ -112,6 +133,9 @@ export class ResultPanel {
     // First result set; the messages when nothing returned rows or the run failed.
     this.active = this.panes.length && !anyError ? 0 : -1;
     this.paint();
+    const disp = performance.now() - t0;
+    for (const l of logs) this.log(l.kind, l.text(disp), l.sql);
+    if (!single && items.length && ipc != null) this.log("info", `${items.length}문장 · 앱 전달 ${fmtMs(Math.round(ipc))} · 표시 ${fmtMs(Math.round(disp))}`);
   }
 
   /** Shows an execution plan (replacing the previous result sets). */
@@ -143,16 +167,26 @@ export class ResultPanel {
     this.stopAll = false;
     const chunk = all ? Math.max(state.settings.maxRows, 50_000) : state.settings.maxRows;
     const t0 = Date.now();
+    const before = pane.grid.rows.length;
+    let read = 0, pass = 0, disp = 0;
     const grid = pane.grid;
     this.busy(true, all ? () => `전체 조회 중 ${grid.rows.length.toLocaleString()}행` : "가져오는 중");
     if (all) this.paintTools();
     try {
       do {
+        const c0 = performance.now();
         const r = await api.sqlFetch(id, chunk);
+        const c1 = performance.now();
         pane.grid.append(r.rows, r.hasMore);
+        read += r.elapsedMs;
+        pass += Math.max(0, c1 - c0 - r.elapsedMs);
+        disp += performance.now() - c1;
         if (!r.hasMore) pane.fetchable = false;
       } while (all && pane.fetchable && !this.stopAll);
-      if (all) this.log("ok", `${pane.grid.rows.length.toLocaleString()}행${pane.fetchable ? "+ (중지됨)" : " 전체"} 조회 · ${fmtMs(Date.now() - t0)}`, pane.sql);
+      const n = pane.grid.rows.length;
+      const phases = fmtPhases([["행 읽기", read], ["앱 전달", pass], ["표시", disp]]);
+      if (all) this.log("ok", `${n.toLocaleString()}행${pane.fetchable ? "+ (중지됨)" : " 전체"} 조회 · ${fmtMs(Date.now() - t0)}${phases}`, pane.sql);
+      else this.log("ok", `${(n - before).toLocaleString()}행 더 가져옴 (총 ${n.toLocaleString()}행${pane.fetchable ? "+" : ""}) · ${fmtMs(Date.now() - t0)}${phases}`, pane.sql);
     } catch (e) {
       pane.fetchable = false;
       pane.grid.hasMore = false;

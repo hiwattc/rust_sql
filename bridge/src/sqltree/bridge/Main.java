@@ -20,6 +20,7 @@ import java.sql.Blob;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.Driver;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
@@ -201,6 +202,7 @@ public final class Main {
             }
             switch (op) {
                 case "execute": submit(h.exec, id, () -> h.execute(req)); return;
+                case "query": submit(h.exec, id, () -> h.query(req)); return;
                 case "fetch": submit(h.exec, id, () -> h.fetch(num(req, "maxRows", 500))); return;
                 case "close_cursor": submit(h.exec, id, () -> { h.closeCursor(); return true; }); return;
                 case "commit": submit(h.exec, id, () -> { h.conn.commit(); return true; }); return;
@@ -409,6 +411,7 @@ public final class Main {
             // sets (no cursor kept) — for plans that come after the query's own rows.
             boolean drain = bool(req, "drainRows", false);
             long t0 = System.nanoTime();
+            long readNs = 0; // reading rows (the rest of elapsed is running the statement)
             Statement st = conn.createStatement();
             boolean keep = false;
             List<Object> results = new ArrayList<>();
@@ -428,12 +431,14 @@ public final class Main {
                         Map<String, Object> res = new LinkedHashMap<>();
                         res.put("type", "rows");
                         res.put("columns", columns(rs, c));
+                        long r0 = System.nanoTime();
                         boolean more = page(c, maxRows, res);
                         results.add(res);
                         if (more && drain) {
                             while (rs.next()) { }
                             more = false;
                         }
+                        readNs += System.nanoTime() - r0;
                         if (more) {
                             cursor = c;
                             keep = true;
@@ -463,8 +468,48 @@ public final class Main {
             r.put("results", results);
             r.put("warnings", warnings);
             r.put("elapsedMs", (System.nanoTime() - t0) / 1_000_000);
+            r.put("readMs", readNs / 1_000_000);
             try { r.put("autoCommit", conn.getAutoCommit()); } catch (Throwable t) { }
             return r;
+        }
+
+        /**
+         * One read-only statement with typed bind values (reports): params = [{t, v}] where t is
+         * text | number | date | datetime | bool | null. Reads up to maxRows; no cursor is kept.
+         */
+        @SuppressWarnings("unchecked")
+        Object query(Map<String, Object> req) throws Exception {
+            closeCursor();
+            int maxRows = Math.max(1, num(req, "maxRows", 5000));
+            int timeout = num(req, "timeoutSec", 0);
+            long t0 = System.nanoTime();
+            Map<String, Object> res = new LinkedHashMap<>();
+            try (PreparedStatement ps = conn.prepareStatement(str(req, "sql"))) {
+                current = ps;
+                ps.setFetchSize(Math.min(maxRows, 1000));
+                ps.setMaxRows(maxRows + 1);
+                if (timeout > 0) ps.setQueryTimeout(timeout);
+                Object list = req.get("params");
+                int k = 1;
+                if (list instanceof List) {
+                    for (Object o : (List<Object>) list) bind(ps, k++, (Map<String, Object>) o);
+                }
+                long e0 = System.nanoTime();
+                try (ResultSet rs = ps.executeQuery()) {
+                    long r0 = System.nanoTime();
+                    Cursor c = new Cursor();
+                    c.st = ps;
+                    c.rs = rs;
+                    res.put("columns", columns(rs, c));
+                    page(c, maxRows, res);
+                    res.put("execMs", (r0 - e0) / 1_000_000);
+                    res.put("readMs", (System.nanoTime() - r0) / 1_000_000);
+                }
+            } finally {
+                current = null;
+            }
+            res.put("elapsedMs", (System.nanoTime() - t0) / 1_000_000);
+            return res;
         }
 
         Object fetch(int maxRows) throws Exception {
@@ -645,6 +690,29 @@ public final class Main {
         for (int k = 0; k < n; k++) s.append(HEX[(b[k] >> 4) & 15]).append(HEX[b[k] & 15]);
         if (total > n) s.append("… (").append(total).append(" bytes)");
         return s.toString();
+    }
+
+    static void bind(PreparedStatement ps, int k, Map<String, Object> p) throws SQLException {
+        String t = String.valueOf(p.get("t"));
+        Object v = p.get("v");
+        if (v == null || "null".equals(t)) {
+            ps.setNull(k, Types.VARCHAR);
+            return;
+        }
+        String s = v.toString();
+        switch (t) {
+            case "number": ps.setBigDecimal(k, new java.math.BigDecimal(s.trim())); break;
+            case "date": ps.setDate(k, java.sql.Date.valueOf(s.trim().substring(0, 10))); break;
+            case "datetime": {
+                String x = s.trim().replace('T', ' ');
+                if (x.length() == 10) x += " 00:00:00";
+                else if (x.length() == 16) x += ":00";
+                ps.setTimestamp(k, java.sql.Timestamp.valueOf(x));
+                break;
+            }
+            case "bool": ps.setBoolean(k, v instanceof Boolean ? (Boolean) v : Boolean.parseBoolean(s)); break;
+            default: ps.setString(k, s);
+        }
     }
 
     static Object cell(ResultSet rs, int k, int type) {

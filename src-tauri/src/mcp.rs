@@ -41,13 +41,14 @@ use crate::db::{Db, Outcome, agent_key};
 use crate::error::AppError;
 use crate::guard::{self, Risk};
 use crate::history::now_ms;
+use crate::report::{self, Report, ReportStore};
 use crate::store::{ConnConfig, Store};
 
 /// Longest a call waits for the user (approval dialog).
 const CALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const RESULT_MAX: usize = 400 * 1024;
 
-pub const TOOLS: [&str; 11] = [
+pub const TOOLS: [&str; 18] = [
     "list_connections",
     "list_schemas",
     "list_tables",
@@ -59,6 +60,13 @@ pub const TOOLS: [&str; 11] = [
     "get_editor",
     "get_result",
     "query_history",
+    "report_guide",
+    "list_reports",
+    "get_report",
+    "save_report",
+    "test_dataset",
+    "render_report",
+    "open_report",
 ];
 
 /// What the window answers for a UI call.
@@ -375,6 +383,80 @@ pub fn tools() -> Vec<Tool> {
                 "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
             } })),
         )),
+        ro(Tool::new(
+            "report_guide",
+            "sqltree 리포트(조회 변수 + 데이터셋 SQL + Jinja2 HTML 템플릿 + 차트·표 컴포넌트) 작성 가이드. 리포트를 만들거나 고치기 전에 먼저 읽을 것.",
+            obj(json!({ "type": "object", "properties": {} })),
+        )),
+        ro(Tool::new(
+            "list_reports",
+            "저장된 리포트 목록(id, 이름, 폴더, 설명, 기본 연결, 데이터셋 수, 수정 시각·수정자).",
+            obj(json!({ "type": "object", "properties": { "query": { "type": "string", "description": "이름·폴더·설명 검색어 (선택)" } } })),
+        )),
+        ro(Tool::new(
+            "get_report",
+            "리포트 정의 전체: 조회 변수, 데이터셋 SQL, 템플릿, CSS.",
+            obj(json!({ "type": "object", "required": ["report"], "properties": { "report": { "type": "string", "description": "리포트 id 또는 이름" } } })),
+        )),
+        Tool::new(
+            "save_report",
+            "리포트를 새로 만들거나(report 생략) 고침. 보낸 항목만 바뀜(params·datasets는 목록 전체를 교체). 저장 전 템플릿 문법·SQL(조회 문장만)·조회 변수를 검사하고, 이전 버전은 이력에 남음. 작성법은 report_guide 참고. 저장 후 render_report로 확인할 것.",
+            obj(json!({ "type": "object", "properties": {
+                "report": { "type": "string", "description": "고칠 리포트 id 또는 이름 (새로 만들 때는 생략)" },
+                "name": { "type": "string" },
+                "folder": { "type": "string", "description": "폴더 경로 (예: 영업/월간)" },
+                "description": { "type": "string" },
+                "connection": { "type": "string", "description": "기본 연결 id 또는 이름" },
+                "params": { "type": "array", "items": { "type": "object", "properties": {
+                    "name": { "type": "string" }, "label": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["text", "number", "date", "datetime", "select", "multi", "bool"] },
+                    "default": { "type": "string" }, "required": { "type": "boolean" },
+                    "options": { "type": "array", "items": { "type": "object", "properties": { "value": { "type": "string" }, "label": { "type": "string" } } } },
+                    "options_sql": { "type": "string" }, "placeholder": { "type": "string" }
+                }, "required": ["name"] } },
+                "datasets": { "type": "array", "items": { "type": "object", "properties": {
+                    "name": { "type": "string" }, "sql": { "type": "string" },
+                    "connection": { "type": "string", "description": "이 데이터셋만 다른 연결로 (선택)" },
+                    "max_rows": { "type": "integer", "minimum": 1, "maximum": 100000 },
+                    "no_cache": { "type": "boolean", "description": "true면 캐시를 쓰지 않고 항상 새로 조회 (자주 바뀌는 데이터)" }
+                }, "required": ["name", "sql"] } },
+                "template": { "type": "string", "description": "HTML + Jinja2" },
+                "css": { "type": "string" }
+            } })),
+        ),
+        Tool::new(
+            "test_dataset",
+            "데이터셋 SQL을 조회 변수 값으로 실행해 바인드 결과·컬럼·샘플 행을 돌려줌(조회 문장만). 저장된 리포트의 데이터셋(report+dataset) 또는 직접 준 sql(+connection). 리포트에 없는 :변수는 params 값의 모양으로 종류를 추정(목록→multi, YYYY-MM-DD→date, 숫자→number, 그 밖→text).",
+            obj(json!({ "type": "object", "properties": {
+                "report": { "type": "string", "description": "리포트 id 또는 이름 (선택)" },
+                "dataset": { "type": "string", "description": "그 리포트의 데이터셋 이름 (sql 대신)" },
+                "sql": { "type": "string", "description": "시험할 SQL (:변수, [[ ]] 사용 가능)" },
+                "connection": { "type": "string", "description": "sql을 실행할 연결 (report가 있으면 생략 시 그 기본 연결)" },
+                "params": { "type": "object", "description": "조회 변수 값 {이름: 값} (생략하면 기본값)" },
+                "max_rows": { "type": "integer", "minimum": 1, "maximum": 200, "description": "기본 20" },
+                "reason": reason
+            } })),
+        ),
+        Tool::new(
+            "render_report",
+            "저장된 리포트를 조회 변수 값으로 실행·렌더링해 결과를 점검: 템플릿 오류(행 번호), 경고(없는 데이터셋·컬럼), 데이터셋별 행 수·샘플, HTML 앞부분. 화면에 띄우지는 않음(open_report).",
+            obj(json!({ "type": "object", "required": ["report"], "properties": {
+                "report": { "type": "string", "description": "리포트 id 또는 이름" },
+                "params": { "type": "object", "description": "조회 변수 값 (생략하면 기본값)" },
+                "html_chars": { "type": "integer", "minimum": 0, "maximum": 50000, "description": "돌려받을 HTML 길이 (기본 4000)" },
+                "fresh": { "type": "boolean", "description": "true면 캐시를 쓰지 않고 데이터셋을 새로 조회 (기본 false: 같은 조건으로 조회한 결과가 있으면 재사용, cachedAt에 표시)" },
+                "reason": reason
+            } })),
+        ),
+        Tool::new(
+            "open_report",
+            "sqltree 창의 리포트 화면에서 리포트를 열어 사용자에게 보여 줌. params를 주면 그 값으로 바로 조회.",
+            obj(json!({ "type": "object", "required": ["report"], "properties": {
+                "report": { "type": "string", "description": "리포트 id 또는 이름" },
+                "params": { "type": "object", "description": "조회 변수 값 (선택)" },
+                "mode": { "type": "string", "enum": ["view", "edit"], "description": "보기(기본) 또는 편집" }
+            } })),
+        ),
     ]
 }
 
@@ -382,7 +464,8 @@ const INSTRUCTIONS: &str = "sqltree는 사용자의 DB 쿼리 툴입니다. DB �
 먼저 list_connections로 연결 id와 종류(kind)를 확인하고, list_tables / describe_table로 구조를 본 뒤 그 DB 문법에 맞는 SQL을 쓰세요 \
 (oracle/tibero: ROWNUM·FETCH FIRST, mssql: TOP, mysql/mariadb/postgresql: LIMIT). 조회는 바로 실행되고, 변경 문장은 사용자의 승인이 필요합니다. \
 운영(env=prd) 연결에서는 특히 신중하게: 먼저 SELECT로 대상 행 수를 확인하고, 위험하거나 큰 변경은 open_in_editor로 사용자에게 넘기세요. \
-쿼리 튜닝을 부탁받으면 explain_query로 실행 계획과 자동 진단을 보고, describe_table로 인덱스를 확인한 뒤 제안하세요.";
+쿼리 튜닝을 부탁받으면 explain_query로 실행 계획과 자동 진단을 보고, describe_table로 인덱스를 확인한 뒤 제안하세요. \
+리포트(조회 화면·대시보드·인쇄용 보고서)를 만들어 달라고 하면 report_guide를 먼저 읽고, test_dataset → save_report → render_report → open_report 순서로 작업하세요.";
 
 #[derive(Clone)]
 struct Handler {
@@ -671,6 +754,11 @@ impl Handler {
                 let r = self.hub.ask(client, tool, a).await?;
                 if r.ok { Ok(r.text) } else { Err(r.text) }
             }
+            "report_guide" => {
+                act.summary = "리포트 가이드".into();
+                Ok(REPORT_GUIDE.to_string())
+            }
+            "list_reports" | "get_report" | "save_report" | "test_dataset" | "render_report" | "open_report" => self.reports(client, tool, args, act).await,
             "query_history" => {
                 let db = app.state::<Db>();
                 let conn = s(args, "connection");
@@ -788,6 +876,235 @@ impl Handler {
         }
         let text = json!({ "connection": cfg.name, "kind": cfg.kind, "statements": list }).to_string();
         if all_ok { Ok(text) } else { Err(text) }
+    }
+}
+
+const REPORT_GUIDE: &str = include_str!("report_guide.md");
+
+/// A report argument object: snake_case keys from the agent → the stored camelCase form.
+fn report_part(v: &Value, h: &Handler) -> Result<Value, String> {
+    let mut v = v.clone();
+    if let Some(list) = v.as_array_mut() {
+        for it in list.iter_mut() {
+            if let Some(o) = it.as_object_mut() {
+                if let Some(x) = o.remove("options_sql") {
+                    o.insert("optionsSql".into(), x);
+                }
+                if let Some(x) = o.remove("max_rows") {
+                    o.insert("maxRows".into(), x);
+                }
+                if let Some(x) = o.remove("no_cache") {
+                    o.insert("noCache".into(), x);
+                }
+                if let Some(c) = o.remove("connection") {
+                    let name = c.as_str().unwrap_or("").trim().to_string();
+                    let id = if name.is_empty() { String::new() } else { h.find(&name)?.id };
+                    o.insert("connId".into(), json!(id));
+                }
+            }
+        }
+    }
+    Ok(v)
+}
+
+fn sample_rows(d: &report::DatasetResult, n: usize) -> Vec<Value> {
+    d.rows.iter().take(n).map(|r| Value::Object(d.columns.iter().cloned().zip(r.iter().cloned()).collect())).collect()
+}
+
+impl Handler {
+    /// Reading a dataset is a read through run_query: approval unless reads run directly.
+    async fn approve_read(&self, client: &str, cfg: &ConnConfig, sql: &str, reason: &str, act: &mut Activity) -> Result<(), String> {
+        let app = self.app()?;
+        if app.state::<Store>().settings().mcp_auto_read {
+            return Ok(());
+        }
+        let r = self
+            .hub
+            .ask(
+                client,
+                "approve",
+                json!({
+                    "connection": { "id": cfg.id, "name": cfg.name, "env": cfg.env, "kind": cfg.kind },
+                    "statements": guard::analyze(sql, crate::db::dialect(cfg)),
+                    "reason": reason,
+                    "strong": false,
+                }),
+            )
+            .await?;
+        if !r.ok {
+            act.decision = "rejected".into();
+            return Err("사용자가 실행을 거부했습니다.".into());
+        }
+        act.decision = "approved".into();
+        Ok(())
+    }
+
+    async fn reports(&self, client: &str, tool: &str, args: &Value, act: &mut Activity) -> Result<String, String> {
+        let app = self.app()?;
+        let store = app.state::<Store>();
+        let reports = app.state::<ReportStore>();
+        let lookup = |id: &str| -> Result<ConnConfig, String> {
+            if id.is_empty() {
+                return Err("연결이 지정되지 않았습니다. save_report의 connection을 정하세요.".into());
+            }
+            self.find(id)
+        };
+        let values = args.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
+        match tool {
+            "list_reports" => {
+                let q = s(args, "query").to_lowercase();
+                let list: Vec<Value> = reports
+                    .list()
+                    .into_iter()
+                    .filter(|r| q.split_whitespace().all(|w| format!("{} {} {}", r.name, r.folder, r.description).to_lowercase().contains(w)))
+                    .map(|r| {
+                        let conn = store.connection(&r.conn_id).map(|c| c.name).unwrap_or_default();
+                        json!({ "id": r.id, "name": r.name, "folder": r.folder, "description": r.description, "connection": conn, "datasets": r.datasets, "updatedAt": r.updated_at, "updatedBy": r.updated_by })
+                    })
+                    .collect();
+                act.summary = format!("리포트 {}개", list.len());
+                Ok(serde_json::to_string(&list).unwrap_or_default())
+            }
+            "get_report" => {
+                let r = reports.find(s(args, "report"))?;
+                act.summary = format!("리포트 '{}' 읽기", r.name);
+                let mut v = serde_json::to_value(&r).unwrap_or_default();
+                v["connection"] = json!(store.connection(&r.conn_id).map(|c| c.name).unwrap_or_default());
+                Ok(v.to_string())
+            }
+            "save_report" => {
+                let key = s(args, "report");
+                let mut base = if key.is_empty() { Report::default() } else { reports.find(key)? };
+                let mut v = serde_json::to_value(&base).unwrap_or_default();
+                for k in ["name", "folder", "description", "template", "css"] {
+                    if let Some(x) = args.get(k).filter(|x| x.is_string()) {
+                        v[k] = x.clone();
+                    }
+                }
+                if let Some(c) = args.get("connection").and_then(Value::as_str) {
+                    v["connId"] = json!(if c.trim().is_empty() { String::new() } else { self.find(c)?.id });
+                }
+                if let Some(p) = args.get("params") {
+                    v["params"] = report_part(p, self)?;
+                }
+                if let Some(d) = args.get("datasets") {
+                    v["datasets"] = report_part(d, self)?;
+                }
+                let mut next: Report = serde_json::from_value(v).map_err(|e| format!("리포트 형식이 올바르지 않습니다: {e}"))?;
+                if next.conn_id.is_empty() && next.datasets.iter().any(|d| d.conn_id.is_empty()) {
+                    return Err("connection(기본 연결)을 정하세요. list_connections로 id를 확인할 수 있습니다.".into());
+                }
+                // Checks before saving: template syntax, parameters, and read-only SQL.
+                if let Err(e) = report::check_template(&next.template) {
+                    return Err(format!("템플릿 오류{}: {}", e.line.map(|l| format!(" ({l}행)")).unwrap_or_default(), e.message));
+                }
+                let st = store.settings();
+                let db = app.state::<Db>();
+                let dummy: serde_json::Map<String, Value> = next
+                    .params
+                    .iter()
+                    .map(|p| {
+                        let v = match p.kind.as_str() {
+                            "date" => json!("2000-01-01"),
+                            "datetime" => json!("2000-01-01 00:00"),
+                            "number" => json!("1"),
+                            "multi" => json!(["1"]),
+                            "bool" => json!(true),
+                            _ => json!("x"),
+                        };
+                        (p.name.clone(), v)
+                    })
+                    .collect();
+                for d in &next.datasets {
+                    let cfg = lookup(report::conn_of(&next, d))?;
+                    let (sql, _) = report::prepare(&d.sql, crate::db::dialect(&cfg), &next.params, &dummy).map_err(|e| format!("데이터셋 {}: {e}", d.name))?;
+                    report::check_read(&db, &cfg, &st, &sql).map_err(|e| format!("데이터셋 {}: {e}", d.name))?;
+                }
+                let is_new = base.id.is_empty();
+                next.id = std::mem::take(&mut base.id);
+                let saved = reports.save(next, &format!("mcp:{client}")).map_err(|e| e.user_message)?;
+                let warnings = report::lint(&saved, |id| store.connection(id).map(|c| crate::db::dialect(&c)).unwrap_or(guard::Dialect::Generic));
+                act.summary = format!("리포트 '{}' {}", saved.name, if is_new { "만듦" } else { "고침" });
+                let _ = app.emit("report-changed", json!({ "id": saved.id, "by": format!("mcp:{client}"), "name": saved.name }));
+                Ok(json!({ "id": saved.id, "name": saved.name, "created": is_new, "warnings": warnings, "next": "render_report로 결과를 확인하고 open_report로 사용자에게 보여 주세요." }).to_string())
+            }
+            "test_dataset" => {
+                let r = if s(args, "report").is_empty() { Report::default() } else { reports.find(s(args, "report"))? };
+                let (ds, conn) = if !s(args, "dataset").is_empty() {
+                    let d = r.datasets.iter().find(|d| d.name == s(args, "dataset")).cloned().ok_or_else(|| format!("데이터셋 '{}'이(가) 없습니다.", s(args, "dataset")))?;
+                    let c = if s(args, "connection").is_empty() { report::conn_of(&r, &d).to_string() } else { s(args, "connection").to_string() };
+                    (d, c)
+                } else if !s(args, "sql").is_empty() {
+                    let c = if s(args, "connection").is_empty() { r.conn_id.clone() } else { s(args, "connection").to_string() };
+                    (report::Dataset { name: "test".into(), sql: s(args, "sql").to_string(), ..Default::default() }, c)
+                } else {
+                    return Err("dataset(리포트의 데이터셋 이름) 또는 sql을 주세요.".into());
+                };
+                let cfg = lookup(&conn)?;
+                act.connection = cfg.name.clone();
+                act.summary = format!("데이터셋 시험: {}", ds.sql.chars().take(140).collect::<String>());
+                let mut params = r.params.clone();
+                // Parameters the report does not define (or no report): guessed from the values.
+                for p in report::infer_params(&ds.sql, crate::db::dialect(&cfg), &values) {
+                    if !params.iter().any(|x| x.name.eq_ignore_ascii_case(&p.name)) {
+                        params.push(p);
+                    }
+                }
+                let vals = report::resolve_values(&params, &values);
+                let (sql, binds) = report::prepare(&ds.sql, crate::db::dialect(&cfg), &params, &vals)?;
+                let st = store.settings();
+                let db = app.state::<Db>();
+                report::check_read(&db, &cfg, &st, &sql)?;
+                self.approve_read(client, &cfg, &sql, s(args, "reason"), act).await?;
+                let max = args.get("max_rows").and_then(Value::as_u64).unwrap_or(20).clamp(1, 200) as u32;
+                let res = report::run_dataset(&db, &cfg, &st, &ds, &params, &vals, Some(max), "mcp", true).await;
+                if let Some(e) = &res.error {
+                    return Err(format!("{e}\n실행한 SQL: {sql}"));
+                }
+                act.summary = format!("{} · {}행", act.summary, res.rows.len());
+                Ok(json!({
+                    "connection": cfg.name, "kind": cfg.kind, "sql": sql, "binds": binds, "params": vals,
+                    "columns": res.columns, "numeric": res.numeric, "rows": sample_rows(&res, max as usize), "rowCount": res.rows.len(), "truncated": res.truncated, "elapsedMs": res.elapsed_ms,
+                })
+                .to_string())
+            }
+            "render_report" => {
+                let r = reports.find(s(args, "report"))?;
+                act.summary = format!("리포트 '{}' 렌더링", r.name);
+                let st = store.settings();
+                for d in &r.datasets {
+                    let cfg = lookup(report::conn_of(&r, d))?;
+                    act.connection = cfg.name.clone();
+                    self.approve_read(client, &cfg, &d.sql, s(args, "reason"), act).await?;
+                }
+                let db = app.state::<Db>();
+                let fresh = args.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+                let out = report::run(&db, &st, &r, &values, None, None, "mcp", fresh, lookup).await;
+                let n = args.get("html_chars").and_then(Value::as_u64).unwrap_or(4000).min(50_000) as usize;
+                let html: String = out.html.chars().take(n).collect();
+                let ds: Vec<Value> = out
+                    .datasets
+                    .iter()
+                    .map(|d| json!({ "name": d.name, "columns": d.columns, "rowCount": d.rows.len(), "truncated": d.truncated, "error": d.error, "elapsedMs": d.elapsed_ms, "cachedAt": d.cached_at, "sample": sample_rows(d, 3) }))
+                    .collect();
+                let ok = out.error.is_none() && out.datasets.iter().all(|d| d.error.is_none());
+                act.summary = format!("{} · {}", act.summary, if ok { format!("경고 {}건", out.warnings.len()) } else { "오류".into() });
+                let text = json!({
+                    "ok": ok, "error": out.error, "warnings": out.warnings, "params": out.values, "datasets": ds,
+                    "htmlChars": out.html.chars().count(), "html": html, "renderMs": out.render_ms, "elapsedMs": out.elapsed_ms,
+                })
+                .to_string();
+                if ok { Ok(text) } else { Err(text) }
+            }
+            _ => {
+                // open_report
+                let r = reports.find(s(args, "report"))?;
+                act.summary = format!("리포트 '{}' 열기", r.name);
+                let mode = if s(args, "mode") == "edit" { "edit" } else { "view" };
+                let reply = self.hub.ask(client, "open_report", json!({ "id": r.id, "params": values, "mode": mode })).await?;
+                if reply.ok { Ok(reply.text) } else { Err(reply.text) }
+            }
+        }
     }
 }
 
